@@ -332,6 +332,85 @@ pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
 }
 
+/// The hot replay needs only a few shader containers. Read that store a
+/// record at a time rather than copying all the title's shaders into
+/// memory again; stop when they have been found or the gate has closed.
+/// Its existing format does not store the hash, so scan in file order.
+/// Report each match as it arrives so the gate can close on time even
+/// when a later shader is missing or near the end of the store.
+pub(super) fn containers_for(
+    wanted: &HashSet<&str>,
+    closed: &std::sync::atomic::AtomicBool,
+    found: impl FnMut(&str, &HashMap<String, Vec<u8>>),
+) -> HashMap<String, Vec<u8>> {
+    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return HashMap::new() };
+    let Ok(metadata) = file.metadata() else { return HashMap::new() };
+    scan_containers(std::io::BufReader::new(file), metadata.len(), wanted, closed, found)
+}
+
+fn scan_containers(
+    mut reader: impl std::io::Read,
+    len: u64,
+    wanted: &HashSet<&str>,
+    closed: &std::sync::atomic::AtomicBool,
+    mut found: impl FnMut(&str, &HashMap<String, Vec<u8>>),
+) -> HashMap<String, Vec<u8>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut stored = HashMap::new();
+    let mut left = len.saturating_sub(SHADERS_TAG.len() as u64);
+    let mut tag = [0; SHADERS_TAG.len()];
+    if reader.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
+        return stored;
+    }
+    let mut buffer = Vec::new();
+    while stored.len() < wanted.len() && left >= 4 && !closed.load(Relaxed) {
+        let mut len = [0; 4];
+        if reader.read_exact(&mut len).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        left -= 4;
+        if len as u64 > left {
+            break;
+        }
+        left -= len as u64;
+        buffer.resize(len, 0);
+        if reader.read_exact(&mut buffer).is_err() {
+            break;
+        }
+        let hash = blake3::hash(&buffer).to_hex();
+        let hash = &hash[..16];
+        if wanted.contains(hash) && !stored.contains_key(hash) {
+            stored.insert(hash.to_owned(), buffer.clone());
+            found(hash, &stored);
+        }
+    }
+    stored
+}
+
+#[cfg(test)]
+#[test]
+fn shader_scan_can_close_before_later_matches() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let mut bytes = SHADERS_TAG.to_vec();
+    let hashes = [b"first".as_slice(), b"later".as_slice()].map(|shader| {
+        bytes.extend((shader.len() as u32).to_le_bytes());
+        bytes.extend(shader);
+        blake3::hash(shader).to_hex()[..16].to_owned()
+    });
+    let wanted = hashes.iter().map(String::as_str).collect();
+    let closed = AtomicBool::new(false);
+    let stored = scan_containers(bytes.as_slice(), bytes.len() as u64, &wanted, &closed, |hash, stored| {
+        assert_eq!(hash, hashes[0]);
+        assert_eq!(stored[hash].as_slice(), b"first");
+        closed.store(true, Relaxed);
+    });
+    assert!(closed.load(Relaxed));
+    assert_eq!(stored.len(), 1);
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
@@ -483,4 +562,10 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+/// A first-use trace cannot be replayed if either of the stores it names
+/// has been deleted. Keep the full warmup in that case while rebuilding it.
+pub(super) fn can_replay(dir: &Path) -> bool {
+    [FILE, SHADERS_FILE].into_iter().all(|name| dir.join(name).is_file())
 }

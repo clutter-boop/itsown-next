@@ -1,0 +1,85 @@
+//! The small, versioned cache of exact pipeline first uses. A complete
+//! menu and entry sample can replace a prior whole sample; corruption or
+//! truncation must never turn an old full warmup into an empty hot gate.
+
+use std::collections::HashSet;
+use std::fmt::Write;
+
+const HEADER: &str = "VICPSOUSE1";
+pub const BEFORE_LIMIT: usize = 512;
+pub const AFTER_LIMIT: usize = 2048;
+
+/// The variant uses the base creation record, not a separate record;
+/// distinguish the two variants even when the base key is the same.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub base: String,
+    pub quad: bool,
+}
+
+#[derive(Default)]
+pub struct Profile {
+    pub before: Vec<Key>,
+    pub after: Vec<Key>,
+}
+
+impl Profile {
+    /// Returns the keys in first-use order, with menu uses first. Reject
+    /// incomplete samples and duplicates instead of silently warming less.
+    pub fn decode(text: &str) -> Option<Vec<Key>> {
+        let mut lines = text.lines();
+        if lines.next()? != HEADER {
+            return None;
+        }
+        let before = lines.next()?.parse::<usize>().ok()?;
+        let after = lines.next()?.parse::<usize>().ok()?;
+        if before == 0 || before > BEFORE_LIMIT || after == 0 || after > AFTER_LIMIT {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(before + after);
+        for _ in 0..before + after {
+            let (kind, base) = lines.next()?.split_once(' ')?;
+            if base.len() != 32 || !base.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                return None;
+            }
+            let quad = match kind {
+                "base" => false,
+                "quad" => true,
+                _ => return None,
+            };
+            keys.push(Key { base: base.to_owned(), quad });
+        }
+        if lines.next().is_some() || keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+            return None;
+        }
+        Some(keys)
+    }
+
+    pub fn encode(&self) -> String {
+        let mut text = format!("{HEADER}\n{}\n{}\n", self.before.len(), self.after.len());
+        for key in self.before.iter().chain(&self.after) {
+            let kind = if key.quad { "quad" } else { "base" };
+            let _ = writeln!(text, "{kind} {}", key.base);
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_first_use_order_and_exact_quad() {
+        let base = "0123456789abcdef0123456789abcdef".to_owned();
+        let profile = Profile {
+            before: vec![Key { base: base.clone(), quad: false }],
+            after: vec![Key { base, quad: true }],
+        };
+        let encoded = profile.encode();
+        assert_eq!(Profile::decode(&encoded).unwrap(), [profile.before[0].clone(), profile.after[0].clone()]);
+        assert!(Profile::decode(encoded.trim_end_matches('\n').rsplit_once('\n').unwrap().0).is_none());
+        assert!(Profile::decode(&encoded.replace("quad ", "base ")).is_none());
+        assert!(Profile::decode(&Profile::default().encode()).is_none());
+    }
+}

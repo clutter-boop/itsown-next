@@ -807,7 +807,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_render_phases_create()`: the function, which ends
 /// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
+/// wait for the blocking warmup set (all queued creations without a profile)
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
@@ -819,8 +819,7 @@ extern "system" fn phases_created() -> u64 {
 
 /// Detours the routine that builds the title's render phases in the image
 /// at `base`, if it is a build we have it for: the title then waits there
-/// for the host pipelines too, and its world does not start before they
-/// are made. Call before the title runs.
+/// for the blocking host pipelines too. Call before the title runs.
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
@@ -830,7 +829,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            larp_hle::modules::d3d12x::use_pipeline_profile(blake3_hex);
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held for the pipeline warmup)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }

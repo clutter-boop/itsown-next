@@ -173,6 +173,11 @@ pub fn watch_split() -> bool {
 pub fn dxil_survey() -> bool {
     dxilsurvey::on()
 }
+/// Whether a usable first-use profile limits the startup pipeline warmup
+/// (on by default), for the startup defaults line.
+pub fn pipeline_hot_warmup() -> bool {
+    pipeline::hot_warmup()
+}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()

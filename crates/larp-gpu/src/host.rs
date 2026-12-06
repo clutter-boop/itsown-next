@@ -12169,8 +12169,9 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    fn intervals_line(&mut self) {
+    fn intervals_line(&mut self) -> usize {
         let mut times = std::mem::take(&mut self.intervals);
+        let frames = times.len();
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -12180,7 +12181,7 @@ impl Meter {
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; +                 99.9th percentile present interval {:.1} ms",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -12190,10 +12191,12 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+                at(&times, 0.999),
             );
         }
         times.clear();
         self.intervals = times;
+        frames
     }
 
     /// Counts a presented frame.
@@ -12223,6 +12226,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        crate::pipeline::note_draw_rate(draws);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -12401,7 +12405,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            self.intervals_line();
+            let interval_frames = self.intervals_line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -12509,6 +12513,7 @@ impl Meter {
                  {told:.0} host-copy changes told",
                 making = crate::pipeline::making(),
             );
+            crate::pipeline::report_work(interval_frames as f64);
             crate::cardzones::report();
             crate::dxilsurvey::report();
             let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
