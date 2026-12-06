@@ -12334,6 +12334,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::dxilsurvey::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

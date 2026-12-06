@@ -1,0 +1,142 @@
+//! What the DXIL the console's compiler wrote beside each shader calls: the
+//! survey for translating shaders from that DXIL instead of from their
+//! GFX10 code (`larp_shader`'s `emit` translates the GFX10 code, since the
+//! DXIL "may use console-only intrinsics"; how many do was not known).
+//!
+//! Each container the title hands over is read once, when the shader table
+//! first sees it ([`seen`]): its `DXIL` part's module, for the functions it
+//! declares (`larp_shader::DxilProgram::functions`). Counted:
+//! shaders by stage and by shader model, the declarations by how many
+//! shaders make them (DXIL's operations by class, `dx.op.<class>`, every
+//! other name whole, with the first shaders that make it), and the shaders
+//! whose declarations are DXIL's operations alone. The line ([`report`]) is
+//! written at most once a minute while the counts move, at the level a
+//! release build logs. `LARP_DXIL_SURVEY=0`: nothing is read.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Survey {
+    shaders: u64,
+    /// Containers with no `DXIL` part, or one that could not be read: by why.
+    unread: HashMap<String, u64>,
+    by_stage: HashMap<&'static str, u64>,
+    by_model: HashMap<(u8, u8), u64>,
+    /// Shaders whose prefix carries the console's `XDAT` table.
+    xdat: u64,
+    /// Declarations by name (DXIL's operations by class): shaders, and the
+    /// hashes of the first few.
+    names: HashMap<String, (u64, Vec<String>)>,
+    /// Shaders that declare nothing but DXIL's operations.
+    only_ops: u64,
+    /// Shaders since the last line, and when it was written.
+    since: u64,
+    written: Option<Instant>,
+}
+
+static SURVEY: Mutex<Option<Survey>> = Mutex::new(None);
+
+/// Hashes kept per name.
+const EXAMPLES: usize = 4;
+
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DXIL_SURVEY").is_none_or(|v| v != "0"))
+}
+
+/// The name a declaration is counted by: `dx.op.<class>` for DXIL's
+/// operations (their names add the overload's type), else the name.
+fn counted(name: &str) -> String {
+    match name.strip_prefix("dx.op.") {
+        Some(rest) => format!("dx.op.{}", rest.split('.').next().unwrap_or(rest)),
+        None => name.to_owned(),
+    }
+}
+
+/// The shader table saw container `bytes` (of `stage`, hash `hash`) for the
+/// first time.
+pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
+    if !on() {
+        return;
+    }
+    use larp_shader::{Container, DxilProgram, FourCC};
+    let read = (|| {
+        let c = Container::parse(bytes).map_err(|e| format!("container: {e}"))?;
+        let part = c.part(FourCC::DXIL).ok_or_else(|| "no DXIL part".to_owned())?;
+        let program = DxilProgram::parse(part.data).map_err(|e| format!("program: {e}"))?;
+        let functions = program.functions().map_err(|e| format!("bitcode: {e}"))?;
+        Ok::<_, String>((program.shader_model, program.xbox_extras().xdat, functions))
+    })();
+    let mut guard = SURVEY.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(Survey::default);
+    s.shaders += 1;
+    s.since += 1;
+    *s.by_stage.entry(stage).or_default() += 1;
+    let (model, xdat, functions) = match read {
+        Ok(r) => r,
+        Err(why) => {
+            *s.unread.entry(why).or_default() += 1;
+            return;
+        }
+    };
+    *s.by_model.entry(model).or_default() += 1;
+    s.xdat += u64::from(xdat);
+    let mut names: Vec<String> = functions.iter().filter(|f| !f.body).map(|f| counted(&f.name)).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.iter().all(|n| n.starts_with("dx.op.")) {
+        s.only_ops += 1;
+    }
+    for name in names {
+        let entry = s.names.entry(name).or_default();
+        entry.0 += 1;
+        if entry.1.len() < EXAMPLES {
+            entry.1.push(hash.to_owned());
+        }
+    }
+}
+
+/// Writes the survey's line if shaders were read since the last one and a
+/// minute has passed (called with the frame line).
+pub(crate) fn report() {
+    const EVERY: Duration = Duration::from_secs(60);
+    let mut guard = SURVEY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else { return };
+    if s.since == 0 || s.written.is_some_and(|t| t.elapsed() < EVERY) {
+        return;
+    }
+    s.since = 0;
+    s.written = Some(Instant::now());
+    let sorted = |m: Vec<(String, u64)>| {
+        let mut m = m;
+        m.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        m.into_iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+    };
+    let stages = sorted(s.by_stage.iter().map(|(k, &n)| ((*k).to_owned(), n)).collect());
+    let models = sorted(s.by_model.iter().map(|(&(a, b), &n)| (format!("{a}.{b}"), n)).collect());
+    let unread = sorted(s.unread.iter().map(|(k, &n)| (k.clone(), n)).collect());
+    let mut ops: Vec<(String, u64)> = Vec::new();
+    let mut other: Vec<(String, u64, String)> = Vec::new();
+    for (name, (n, examples)) in &s.names {
+        if name.starts_with("dx.op.") {
+            ops.push((name["dx.op.".len()..].to_owned(), *n));
+        } else {
+            other.push((name.clone(), *n, examples.join(" ")));
+        }
+    }
+    other.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let other: Vec<String> = other.into_iter().map(|(k, n, e)| format!("{k} {n} (e.g. {e})")).collect();
+    tracing::info!(
+        "DXIL survey: {} shaders read ({stages}); shader models: {models}; with the console's XDAT table: {}; not \
+         read: {}; declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
+         DXIL's operations by class, by shaders: {}",
+        s.shaders,
+        s.xdat,
+        if unread.is_empty() { "none".to_owned() } else { unread },
+        s.only_ops,
+        if other.is_empty() { "none".to_owned() } else { other.join("; ") },
+        sorted(ops),
+    );
+}
