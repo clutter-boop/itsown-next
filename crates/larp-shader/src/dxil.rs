@@ -82,6 +82,105 @@ pub struct XboxExtras {
     pub xbop: bool,
 }
 
+/// The part's Xbox index, independently of whether its bitcode parses.
+pub struct DxilLayout<'a> {
+    part: &'a [u8],
+    pub xdat: bool,
+    entries: Vec<(u32, u32, u32)>,
+    xdat_error: Option<&'static str>,
+}
+
+impl<'a> DxilLayout<'a> {
+    pub fn inspect(part: &'a [u8]) -> Self {
+        let xdat = part.get(24..28) == Some(b"XDAT");
+        let mut layout = Self { part, xdat, entries: Vec::new(), xdat_error: None };
+        if xdat {
+            match u32_at(part, 28) {
+                Ok(n @ 0..=64) => {
+                    for i in 0..n as usize {
+                        let at = 36 + 12 * i;
+                        let (Ok(kind), Ok(offset), Ok(size)) = (u32_at(part, at), u32_at(part, at + 4), u32_at(part, at + 8)) else {
+                            layout.xdat_error = Some("XDAT table cut short");
+                            break;
+                        };
+                        layout.entries.push((kind, offset, size));
+                    }
+                }
+                Ok(_) => layout.xdat_error = Some("XDAT implausible entry count"),
+                Err(_) => layout.xdat_error = Some("XDAT header cut short"),
+            }
+        }
+        layout
+    }
+
+    pub fn xdat_kinds(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().map(|&(kind, _, _)| kind)
+    }
+
+    fn declared_bitcode(part: &[u8]) -> Option<(u64, u64)> {
+        (part.get(8..12) == Some(b"DXIL")).then_some(())?;
+        Some((8 + u64::from(u32_at(part, 16).ok()?), u64::from(u32_at(part, 20).ok()?)))
+    }
+
+    pub fn bitcode_range(&self) -> &'static str {
+        match Self::declared_bitcode(self.part) {
+            Some((at, len)) if at + len <= self.part.len() as u64 => "in part",
+            Some(_) => "out of part",
+            None => "no complete DXIL header",
+        }
+    }
+
+    /// First LLVM magic in the part, not necessarily valid bitcode.
+    pub fn first_llvm_magic(&self) -> Option<usize> {
+        self.part.windows(4).position(|w| w == LLVM_BITCODE_MAGIC)
+    }
+
+    pub fn llvm_magic_shift(&self, found: usize) -> Option<i64> {
+        let (at, _) = Self::declared_bitcode(self.part)?;
+        Some(found as i64 - at as i64)
+    }
+
+    fn blob(&self, offset: u32, size: u32) -> Option<&'a [u8]> {
+        let at = offset as usize;
+        self.part.get(at..at.checked_add(size as usize)?)
+    }
+
+    /// The bounded header evidence to keep when a title part cannot be
+    /// read. The outer declaration and the XDAT bitcode entry are shown
+    /// separately: the latter may hold only a stub.
+    pub fn describe(&self, found: Option<usize>) -> String {
+        fn header(bytes: &[u8]) -> String {
+            let Some((start, len)) = DxilLayout::declared_bitcode(bytes) else {
+                return format!("no complete program header, head={:02x?}", &bytes[..bytes.len().min(8)]);
+            };
+            let declared = u64::from(u32_at(bytes, 4).unwrap()) * 4;
+            let head = usize::try_from(start).ok().and_then(|at| bytes.get(at..))
+                .map(|tail| &tail[..tail.len().min(8).min(len as usize)]);
+            let sample = head.map_or_else(|| "out of bounds".to_owned(), |b| format!("{b:02x?}"));
+            format!("program={declared} B, bitcode-start={start:#x}, bitcode-size={len} B, bitcode-head={sample}")
+        }
+        let xdat = if let Some(why) = self.xdat_error {
+            why.to_owned()
+        } else if let Some(&(_, offset, size)) = self.entries.iter().find(|e| e.0 == 7) {
+            let layout = self.blob(offset, size).map_or_else(|| "out of bounds".to_owned(), header);
+            format!("XDAT kind 0x07: offset={offset:#x}, size={size} B, {layout}")
+        } else if self.xdat {
+            "XDAT kind 0x07 absent".to_owned()
+        } else {
+            "XDAT absent".to_owned()
+        };
+        let magic = found.map_or_else(|| "not in part".to_owned(), |at| {
+            let entry = self.entries.iter().find(|&&(_, offset, size)| {
+                self.blob(offset, size).is_some()
+                    && at as u64 >= u64::from(offset)
+                    && at as u64 + 4 <= u64::from(offset) + u64::from(size)
+            });
+            entry.map_or_else(|| format!("{at:#x}"), |&(kind, _, _)| format!("{at:#x} in XDAT kind {kind:#04x}"))
+        });
+        format!("part={} B, {}; first LLVM magic={magic}; {xdat}", self.part.len(), header(self.part))
+    }
+}
+
 impl<'a> DxilProgram<'a> {
     pub fn parse(part: &'a [u8]) -> Result<Self, ShaderError> {
         let version = u32_at(part, 0)?;
@@ -132,7 +231,7 @@ impl<'a> DxilProgram<'a> {
 }
 
 /// A function the bitcode's module names: its name, and whether the module
-/// gives its body (else it is a declaration: an intrinsic the compiler
+    /// gives its body (else it is a declaration: an intrinsic the compiler
 /// calls, `dx.op.*` and the like).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
@@ -152,7 +251,17 @@ impl DxilProgram<'_> {
     /// in that order, and its value symbol table, which names them; other
     /// blocks (function bodies, constants, metadata) are stepped over.
     pub fn functions(&self) -> Result<Vec<Declared>, ShaderError> {
-        use crate::bitread::{Entry, ReadError, Reader};
+        let mut reader = crate::bitread::Reader::new(self.bitcode);
+        Self::read_functions(&mut reader).map_err(|err| {
+            match reader.undefined_abbreviation {
+                Some((block, id)) => ShaderError::DxilAbbreviation { block, id },
+                None => err,
+            }
+        })
+    }
+
+    fn read_functions(r: &mut crate::bitread::Reader<'_>) -> Result<Vec<Declared>, ShaderError> {
+        use crate::bitread::{BLOCKINFO, Entry, ReadError};
         const MODULE_BLOCK: u64 = 8;
         const VALUE_SYMTAB_BLOCK: u64 = 14;
         const GLOBALVAR: u64 = 7;
@@ -163,23 +272,25 @@ impl DxilProgram<'_> {
             ReadError::Truncated => ShaderError::Malformed("bitcode cut short"),
             ReadError::Malformed(why) => ShaderError::Malformed(why),
         };
-        let mut r = Reader::new(self.bitcode);
         // Per module value: Some(has a body) for a function, None otherwise.
         let mut values: Vec<Option<bool>> = Vec::new();
         let mut names: Vec<(u64, String)> = Vec::new();
         let mut found_module = false;
         while !r.at_end() {
             match r.next().map_err(bad)? {
+                Entry::Block(BLOCKINFO) => r.enter().map_err(bad)?,
                 Entry::Block(MODULE_BLOCK) if !found_module => {
                     found_module = true;
                     r.enter().map_err(bad)?;
                     loop {
                         match r.next().map_err(bad)? {
+                            Entry::Block(BLOCKINFO) => r.enter().map_err(bad)?,
                             Entry::End => break,
                             Entry::Block(VALUE_SYMTAB_BLOCK) => {
                                 r.enter().map_err(bad)?;
                                 loop {
                                     match r.next().map_err(bad)? {
+                                        Entry::Block(BLOCKINFO) => r.enter().map_err(bad)?,
                                         Entry::End => break,
                                         Entry::Block(_) => r.skip().map_err(bad)?,
                                         Entry::Record(rec) if rec.code == VST_ENTRY && !rec.ops.is_empty() => {
@@ -269,5 +380,35 @@ mod tests {
         for (g, (name, body)) in got.iter().zip(want) {
             assert_eq!((g.name.as_str(), g.body), (name, body));
         }
+    }
+
+    #[test]
+    fn probes_xdat_even_when_the_outer_header_points_to_non_bitcode() {
+        let inner = part(&LLVM_BITCODE_MAGIC);
+        let mut outer = part(&[0; 24]);
+        outer[24..28].copy_from_slice(b"XDAT");
+        outer[28..32].copy_from_slice(&1u32.to_le_bytes());
+        outer[36..40].copy_from_slice(&7u32.to_le_bytes());
+        outer[40..44].copy_from_slice(&48u32.to_le_bytes());
+        outer[44..48].copy_from_slice(&(inner.len() as u32).to_le_bytes());
+        outer.extend_from_slice(&inner);
+
+        let probe = DxilLayout::inspect(&outer);
+        assert!(probe.xdat);
+        assert_eq!(probe.xdat_kinds().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(probe.bitcode_range(), "in part");
+        assert_eq!(probe.first_llvm_magic(), Some(72));
+        assert_eq!(probe.llvm_magic_shift(72), Some(48));
+        assert!(matches!(DxilProgram::parse(&outer), Err(ShaderError::Malformed("bitcode lacks LLVM magic"))));
+        let sample = probe.describe(Some(72));
+        assert!(sample.contains("first LLVM magic=0x48 in XDAT kind 0x07"), "{sample}");
+        assert!(sample.contains("bitcode-head=[42, 43, c0, de]"), "{sample}");
+
+        outer.truncate(68);
+        outer[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        let probe = DxilLayout::inspect(&outer);
+        assert_eq!(probe.bitcode_range(), "out of part");
+        assert_eq!(probe.first_llvm_magic(), None);
+        assert!(probe.describe(None).contains("size=28 B, out of bounds"));
     }
 }
