@@ -1,5 +1,10 @@
+use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+pub(super) fn enabled(switch: Option<&OsStr>) -> bool {
+    switch != Some(OsStr::new("0"))
+}
 
 /// A resident object and when it was last used. A recording's reference
 /// takes it out of consideration even if the idle interval has elapsed.
@@ -39,7 +44,16 @@ impl<T> Resident<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::Resident;
+    use super::{OsStr, Resident, enabled};
+
+    #[test]
+    fn only_zero_turns_eviction_off() {
+        assert!(enabled(None));
+        assert!(!enabled(Some(OsStr::new("0"))));
+        for value in ["1", "", "false", "0 "] {
+            assert!(enabled(Some(OsStr::new(value))));
+        }
+    }
 
     #[test]
     fn the_idle_interval_must_have_elapsed() {

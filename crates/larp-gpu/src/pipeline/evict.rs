@@ -2,7 +2,7 @@
 //! of an idle pipeline, but let its driver's pipeline state go. A list
 //! holds that state from its first binding until its recording is given
 //! back; the next list to bind an evicted pipeline makes it from the
-//! existing blob cache.
+//! existing blob cache. On by default; `LARP_PIPELINE_EVICT=0` turns it off.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -20,11 +20,14 @@ use idle::Resident;
 
 const DEFAULT_MINUTES: u64 = 5;
 
-/// The idle interval, or none when the experiment is off.
+/// The idle interval (five minutes unless `LARP_PIPELINE_EVICT_MINUTES`
+/// sets it), or none with `LARP_PIPELINE_EVICT=0`.
 pub(crate) fn idle_ms() -> Option<u64> {
     static IDLE: OnceLock<Option<u64>> = OnceLock::new();
     *IDLE.get_or_init(|| {
-        if !std::env::var_os("LARP_PIPELINE_EVICT").is_some_and(|v| v == "1") {
+        let switch = std::env::var_os("LARP_PIPELINE_EVICT");
+        if !idle::enabled(switch.as_deref()) {
+            tracing::info!("pipeline eviction: off (LARP_PIPELINE_EVICT=0)");
             return None;
         }
         let minutes = std::env::var("LARP_PIPELINE_EVICT_MINUTES")
@@ -33,7 +36,8 @@ pub(crate) fn idle_ms() -> Option<u64> {
             .filter(|&n| n != 0 && n <= u64::MAX / 60_000)
             .unwrap_or(DEFAULT_MINUTES);
         tracing::info!(
-            "pipeline eviction: on after {minutes} idle minutes, only above the card memory target"
+            "pipeline eviction: on by default; idle interval {minutes} minutes, only above the card memory target; \
+             LARP_PIPELINE_EVICT=0 turns it off"
         );
         Some(minutes * 60_000)
     })
@@ -235,10 +239,23 @@ pub(crate) fn sweep() {
     let evicted = EVICTED.load(Relaxed);
     let rebuilt = REBUILT.load(Relaxed);
     let blob_mib = BLOB_BYTES.load(Relaxed) as f64 / (1 << 20) as f64;
+    let pressure = figures.map_or_else(
+        || "card use and target not reported".to_owned(),
+        |f| {
+            let compares = if over {
+                "above target"
+            } else {
+                "at or below target"
+            };
+            format!(
+                "card use {} MiB, target {} MiB ({compares})",
+                f.used >> 20,
+                f.target() >> 20
+            )
+        },
+    );
     tracing::info!(
-        card_in_use_mib = ?figures.map(|f| f.used >> 20),
-        card_target_mib = ?figures.map(|f| f.target() >> 20),
-        over_target = over,
-        "pipeline eviction: {evicted} evicted, {rebuilt} rebuilt since start; {blob_mib:.1} MiB of evicted cache blobs (not card memory)"
+        "pipeline eviction: evicted {evicted} pipelines, rebuilt {rebuilt} pipelines since start; \
+         evicted cache blobs {blob_mib:.1} MiB; {pressure}"
     );
 }
