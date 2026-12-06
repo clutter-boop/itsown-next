@@ -13,6 +13,32 @@ use std::sync::{Mutex, OnceLock};
 use larp_pipeline::first_use::{AFTER_LIMIT, BEFORE_LIMIT, Key, Profile};
 
 const AFTER_FRAMES: u64 = 600;
+/// Loading and the menu draw tens of times per frame; the first measured
+/// world interval drew 3,760. Use the existing meter rather than count
+/// again on recording threads, and keep the first uses before it reports.
+const WORLD_DRAWS_PER_FRAME: f64 = 1_000.0;
+
+struct Window {
+    phases: AtomicU64,
+    world: AtomicU64,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self { phases: AtomicU64::new(u64::MAX), world: AtomicU64::new(u64::MAX) }
+    }
+
+    fn start_world(&self, frame: u64, draws_per_frame: f64) -> bool {
+        self.phases.load(Relaxed) != u64::MAX
+            && draws_per_frame >= WORLD_DRAWS_PER_FRAME
+            && self.world.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
+    }
+
+    fn complete(&self, frame: u64) -> bool {
+        let world = self.world.load(Relaxed);
+        world != u64::MAX && frame >= world.saturating_add(AFTER_FRAMES)
+    }
+}
 
 pub(super) struct Hot {
     pub(super) keys: Vec<Key>,
@@ -55,9 +81,7 @@ struct Session {
     path: PathBuf,
     hot: Option<Hot>,
     record: Mutex<Profile>,
-    /// Start of the early-world sampling window, not a statement that the
-    /// first world frame has presented. The title loads more after this.
-    phases: AtomicU64,
+    window: Window,
     saved: AtomicBool,
     save_lock: Mutex<()>,
 }
@@ -87,7 +111,7 @@ pub(super) fn start(build: &str) {
         path,
         hot,
         record: Mutex::new(Profile::default()),
-        phases: AtomicU64::new(u64::MAX),
+        window: Window::new(),
         saved: AtomicBool::new(false),
         save_lock: Mutex::new(()),
     });
@@ -109,18 +133,25 @@ pub(super) fn mode() -> &'static str {
 
 pub(super) fn phases_done() {
     if let Some(s) = SESSION.get() {
-        let _ = s.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
+        let _ = s.window.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
+    }
+}
+
+pub(super) fn note_draw_rate(draws_per_frame: f64) {
+    let Some(s) = SESSION.get() else { return };
+    let frame = crate::frame::current();
+    if s.window.start_world(frame, draws_per_frame) {
+        tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
     }
 }
 
 pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
     let Some(s) = SESSION.get() else { return };
-    let phases = s.phases.load(Relaxed);
-    if frame >= phases.saturating_add(AFTER_FRAMES) {
+    if s.window.complete(frame) {
         return;
     }
     let mut record = s.record.lock().unwrap_or_else(|e| e.into_inner());
-    let (keys, limit) = if frame < phases {
+    let (keys, limit) = if frame < s.window.phases.load(Relaxed) {
         (&mut record.before, BEFORE_LIMIT)
     } else {
         (&mut record.after, AFTER_LIMIT)
@@ -132,8 +163,22 @@ pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
 
 pub(super) fn waiting() -> bool {
     SESSION.get().is_some_and(|s| {
-        !s.saved.load(Relaxed) && crate::frame::current() >= s.phases.load(Relaxed).saturating_add(AFTER_FRAMES)
+        !s.saved.load(Relaxed) && s.window.complete(crate::frame::current())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn loading_frames_do_not_expire_the_world_sample() {
+    let window = Window::new();
+    assert!(!window.start_world(10, 4_000.0));
+    window.phases.store(20, Relaxed);
+    assert!(!window.start_world(1_000, 12.0));
+    assert!(!window.complete(1_000));
+    assert!(window.start_world(1_001, 3_760.0));
+    assert!(!window.start_world(1_002, 4_000.0));
+    assert!(!window.complete(1_600));
+    assert!(window.complete(1_601));
 }
 
 /// Save only a complete sample, and only after the creation list is saved.

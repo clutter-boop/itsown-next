@@ -953,6 +953,10 @@ pub(super) fn hot_warmup() -> bool {
     profile::on()
 }
 
+pub(crate) fn note_draw_rate(draws_per_frame: f64) {
+    profile::note_draw_rate(draws_per_frame);
+}
+
 /// Reports pipeline work over the host's regular frame-report interval,
 /// since the queue length alone cannot show a synchronous title-thread
 /// compile which finishes before the next sample.
