@@ -23,6 +23,18 @@ impl<T> Resident<T> {
     pub(super) fn can_evict(this: &mut Arc<Self>, now: u64, idle: u64) -> bool {
         Arc::get_mut(this).is_some_and(|p| now.saturating_sub(*p.used.get_mut()) >= idle)
     }
+
+    /// A failed recreation leaves the slot empty, so the next binding can
+    /// try again after a transient driver failure.
+    pub(super) fn get_or_rebuild(
+        slot: &mut Option<Arc<Self>>,
+        rebuild: impl FnOnce() -> Option<Arc<Self>>,
+    ) -> Option<&Arc<Self>> {
+        if slot.is_none() {
+            *slot = Some(rebuild()?);
+        }
+        slot.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -51,5 +63,15 @@ mod tests {
         drop(other_list);
         assert!(!Resident::can_evict(&mut object, 159_999, 60_000));
         assert!(Resident::can_evict(&mut object, 160_000, 60_000));
+    }
+
+    #[test]
+    fn a_failed_rebuild_can_be_retried() {
+        let mut slot = None;
+        assert!(Resident::get_or_rebuild(&mut slot, || None).is_none());
+        let resident =
+            Resident::get_or_rebuild(&mut slot, || Some(Resident::new(17, 100))).unwrap();
+        assert_eq!(resident.value, 17);
+        assert!(Resident::get_or_rebuild(&mut slot, || panic!("already resident")).is_some());
     }
 }

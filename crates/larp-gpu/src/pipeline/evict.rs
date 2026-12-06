@@ -47,13 +47,7 @@ pub(crate) enum Pso {
 pub(crate) struct Slot {
     owner: Weak<Pending>,
     blob: String,
-    state: Mutex<State>,
-}
-
-enum State {
-    Resident(Arc<Resident<ID3D12PipelineState>>),
-    Evicted,
-    Refused,
+    state: Mutex<Option<Arc<Resident<ID3D12PipelineState>>>>,
 }
 
 /// The list holds this from its first bind. The slot gives the binding a
@@ -82,7 +76,7 @@ impl Pso {
             Self::Evictable(Arc::new(Slot {
                 owner: Arc::downgrade(owner),
                 blob,
-                state: Mutex::new(State::Resident(Resident::new(pso, coarse_ms()))),
+                state: Mutex::new(Some(Resident::new(pso, coarse_ms()))),
             }))
         } else {
             Self::Fixed(pso)
@@ -130,16 +124,11 @@ impl Pso {
             Self::Evictable(slot) => {
                 let held = {
                     let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(*state, State::Evicted) {
-                        let Some(pso) = slot.owner.upgrade().and_then(|p| p.rebuild(pipeline))
-                        else {
-                            *state = State::Refused;
-                            return false;
-                        };
-                        *state = State::Resident(Resident::new(pso, coarse_ms()));
+                    let Some(pso) = Resident::get_or_rebuild(&mut state, || {
+                        let pso = slot.owner.upgrade()?.rebuild(pipeline)?;
                         REBUILT.fetch_add(1, Relaxed);
-                    }
-                    let State::Resident(pso) = &*state else {
+                        Some(Resident::new(pso, coarse_ms()))
+                    }) else {
                         return false;
                     };
                     Held {
@@ -158,11 +147,12 @@ impl Pso {
 
 impl Slot {
     fn evict(&self, now: u64, idle: u64, disk_looks: &mut usize) -> Option<u64> {
-        let eligible = |state: &mut State| match state {
+        let eligible = |state: &mut Option<_>| {
             // The slot has the only reference once all lists using the
             // PSO have been discarded or returned after their fences.
-            State::Resident(pso) => Resident::can_evict(pso, now, idle),
-            _ => false,
+            state
+                .as_mut()
+                .is_some_and(|pso| Resident::can_evict(pso, now, idle))
         };
         if !eligible(&mut *self.state.try_lock().ok()?) {
             return None;
@@ -176,7 +166,7 @@ impl Slot {
             if !eligible(&mut state) {
                 return None;
             }
-            std::mem::replace(&mut *state, State::Evicted)
+            state.take()
         };
         drop(old);
         Some(bytes)
