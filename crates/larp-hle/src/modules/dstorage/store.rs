@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
-use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+use super::{BCPACK, MEMORY_SOURCE, READ, Request, Scratch, ZLIB};
 
 /// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
@@ -486,7 +486,7 @@ const ZLIB_LEAST: u64 = 64 << 10;
 
 /// A stored result read back: the data record, the decoded bytes at its end.
 pub(crate) struct Stored {
-    record: Vec<u8>,
+    record: Scratch,
     start: usize,
 }
 
@@ -548,12 +548,15 @@ impl Wanted<'_> {
     }
 
     /// Reads and checks the record at `loc`, through this thread's own
-    /// handle on the data file.
+    /// handle on the data file. Uses the source read buffer: a hit does not
+    /// need the source, and the full record must be read before it is checked.
+    /// The diagnostic comparison can take another buffer while this one is
+    /// checked out; only one is kept in the read slot between requests.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
         thread_local! {
             static READER: std::cell::OnceCell<Option<std::fs::File>> = const { std::cell::OnceCell::new() };
         }
-        let mut record = vec![0u8; loc.record_len() as usize];
+        let mut record = Scratch::take(READ, loc.record_len() as usize);
         let read = READER.with(|reader| {
             let file = reader.get_or_init(|| {
                 OpenOptions::new()
