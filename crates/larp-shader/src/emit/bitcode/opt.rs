@@ -109,6 +109,19 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: immediate dominator (`usize::MAX` if unreached).
+    idom: Vec<usize>,
+}
+
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    while b != a {
+        let p = idom[b];
+        if p == usize::MAX || p == b {
+            return false;
+        }
+        b = p;
+    }
+    true
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -238,6 +251,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & (REUSE | FIXED) != 0 && super::super::shader_licm() {
+                    changed |= self.licm(passes);
+                }
                 if !changed {
                     break;
                 }
@@ -350,7 +366,133 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
+    }
+
+    /// Hoists loop-invariant pure and fixed-read instructions from natural
+    /// loops into their dedicated preheader (`Term::Br(header)`).
+    fn licm(&mut self, passes: u32) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let effects = self.effects();
+        let every_fixed = passes & FIXED != 0 && !self.stores_to_buffers();
+        let allow_fixed = passes & FIXED != 0;
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        // Walk headers in reverse RPO so inner loops hoist before outer loops.
+        for &h in tree.order.iter().rev() {
+            let back_edges: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| dominates(&tree.idom, h, p))
+                .collect();
+            if back_edges.is_empty() {
+                continue;
+            }
+
+            // Collect natural loop blocks via reverse DFS from back-edge sources.
+            let mut in_loop = vec![false; n];
+            in_loop[h] = true;
+            let mut stack = Vec::new();
+            for p in back_edges {
+                if !in_loop[p] {
+                    in_loop[p] = true;
+                    stack.push(p);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &p in &tree.preds[cur] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+
+            // Require a single dedicated preheader that unconditionally jumps to `h`.
+            let mut outside = tree.preds[h].iter().copied().filter(|&p| !in_loop[p]);
+            let Some(pre) = outside.next() else {
+                continue;
+            };
+            if outside.next().is_some() || !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
+                continue;
+            }
+
+            let loop_blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| in_loop[b])
+                .collect();
+
+            loop {
+                let mut moved = false;
+                for &b in &loop_blocks {
+                    // Only the loop header `h` is guaranteed to execute on entry
+                    // from `pre` (before any loop-exit or descriptor-kind guard).
+                    let guaranteed = b == h;
+                    let mut keep = Vec::with_capacity(self.blocks[b].body.len());
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    for i in body {
+                        let hoistable = match self.class(&effects, i) {
+                            Effect::Pure => {
+                                let needs_guard = match self.insts[i as usize].op {
+                                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _) => true,
+                                    Op::Call(f, _) => {
+                                        let name = &self.funcs[f as usize].name;
+                                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                                        self.funcs[f as usize].attr == Some(Attr::ReadOnly)
+                                            || name.starts_with("createHandle")
+                                            || name.starts_with("annotateHandle")
+                                    }
+                                    _ => false,
+                                };
+                                !needs_guard || guaranteed
+                            }
+                            Effect::Reads if allow_fixed && guaranteed => {
+                                self.fixed_read(i, every_fixed)
+                            }
+                            _ => false,
+                        };
+                        let mut invariant = hoistable;
+                        if invariant {
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(op_i) = v {
+                                    let db = def_block[op_i as usize];
+                                    if db == usize::MAX || in_loop[db] {
+                                        invariant = false;
+                                    }
+                                }
+                            });
+                        }
+                        if invariant {
+                            self.blocks[pre].body.push(i);
+                            def_block[i as usize] = pre;
+                            moved = true;
+                            any_changed = true;
+                        } else {
+                            keep.push(i);
+                        }
+                    }
+                    self.blocks[b].body = keep;
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -1272,6 +1414,137 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod licm_tests {
+    use super::*;
+
+    #[test]
+    fn hoists_invariant_pure_and_fixed_loads_out_of_loop() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let ft_load = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i1t]);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ft_heap, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ft_load, Some(Attr::ReadOnly), false);
+        let f_sink = m.function("dx.op.discard", ft_sink, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let header = m.new_block();
+        let exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let ten = m.i32(10);
+        let false_v = m.bool(false);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let op_load = m.i32(139);
+        let iu = m.undef(i32t);
+
+        let tid = m.call(pre, f_in, vec![op_tid, zero]);
+        m.terminate(pre, Term::Br(header));
+
+        let idx = m.phi(header, i32t);
+        // Loop-invariant chain inside header: pure arithmetic -> heap handle -> fixed read
+        let slot = m.bin(header, Bin::Add, tid, one);
+        let h = m.call(header, f_heap, vec![op_heap, slot, false_v, false_v]);
+        let _r = m.call(header, f_load, vec![op_load, h, zero, iu, mask1, align4]);
+        // Loop-variant induction variable
+        let next = m.bin(header, Bin::Add, idx, one);
+        let cond = m.cmp(header, pred::IULT, next, ten);
+        m.call(header, f_sink, vec![cond]);
+        m.set_phi(idx, vec![(zero, pre), (next, header)]);
+        m.terminate(header, Term::CondBr(cond, header, exit));
+        m.terminate(exit, Term::Ret);
+
+        let before_pre = m.blocks[pre].body.len();
+        m.optimise(REUSE | FIXED);
+
+        // `slot`, `h`, and `_r` (3 instructions) should have been hoisted into `pre`.
+        assert_eq!(m.blocks[pre].body.len(), before_pre + 3);
+        // `next`, `cond`, and `discard` remain in `header`.
+        assert_eq!(m.blocks[header].body.len(), 3);
+    }
+
+    #[test]
+    fn does_not_speculate_cbv_or_buffer_reads_from_non_header_loop_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let cb_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let ft_cbv = m.func_ty(cb_ret, vec![i32t, handle, i32t]);
+        let ft_load = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i1t]);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ft_heap, Some(Attr::ReadNone), false);
+        let f_cbv = m.function("dx.op.cbufferLoadLegacy.f32", ft_cbv, Some(Attr::ReadOnly), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ft_load, Some(Attr::ReadOnly), false);
+        let f_sink = m.function("dx.op.discard", ft_sink, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let header = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let false_v = m.bool(false);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let iu = m.undef(i32t);
+
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let op_cbv = m.i32(59);
+        let op_load = m.i32(139);
+
+        let n = m.call(pre, f_in, vec![op_tid, zero]);
+        let h = m.call(pre, f_heap, vec![op_heap, zero, false_v, false_v]);
+        m.terminate(pre, Term::Br(header));
+
+        // Header checks loop bound `idx < n` before entering `body`.
+        let idx = m.phi(header, i32t);
+        let cond = m.cmp(header, pred::IULT, idx, n);
+        m.terminate(header, Term::CondBr(cond, body, exit));
+
+        // `body` dominates the back edge but is skipped when `n == 0`:
+        // neither CBV nor rawBufferLoad may be hoisted into `pre`.
+        let _cb = m.call(body, f_cbv, vec![op_cbv, h, zero]);
+        let _rb = m.call(body, f_load, vec![op_load, h, zero, iu, mask1, align4]);
+        let next = m.bin(body, Bin::Add, idx, one);
+        m.call(body, f_sink, vec![cond]);
+        m.set_phi(idx, vec![(zero, pre), (next, body)]);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        let before_pre = m.blocks[pre].body.len();
+        m.optimise(REUSE | FIXED);
+
+        assert_eq!(m.blocks[pre].body.len(), before_pre);
+        assert_eq!(m.blocks[body].body.len(), 4);
     }
 }
 

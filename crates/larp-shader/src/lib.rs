@@ -115,6 +115,12 @@ pub fn vector_raw_loads() -> bool {
     emit::vector_raw_loads()
 }
 
+/// Whether loop-invariant pure and fixed-read ops are hoisted in
+/// `bitcode::opt` (`LARP_SHADER_LICM`; on by default), for the same line.
+pub fn shader_licm() -> bool {
+    emit::shader_licm()
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
@@ -122,6 +128,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_HW_F16_RTZ",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_SHADER_LICM",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SKIP_HEAP_SHIFT",

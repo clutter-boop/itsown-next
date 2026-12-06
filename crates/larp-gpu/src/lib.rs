@@ -189,6 +189,10 @@ pub fn fold_clamps() -> bool {
 pub fn vector_raw_loads() -> bool {
     larp_shader::vector_raw_loads()
 }
+/// [`larp_shader::shader_licm`], for the same line.
+pub fn shader_licm() -> bool {
+    larp_shader::shader_licm()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
