@@ -1019,6 +1019,9 @@ public:
     */
     void CalculateStatistics(DetailedStatistics* pStats);
 
+    // The layer's periodic texture heap account; excludes dedicated allocations.
+    void GetBlockOccupancy(UINT64 (&stats)[6]);
+
     /** \brief Associates a name with the pool. This name is for use in debug diagnostics and tools.
 
     Internal copy of the string is made, so the memory pointed by the argument can be

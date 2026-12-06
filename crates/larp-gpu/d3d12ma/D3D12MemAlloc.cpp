@@ -10164,6 +10164,36 @@ void Pool::CalculateStatistics(DetailedStatistics* pStats)
     m_Pimpl->CalculateStatistics(*pStats);
 }
 
+void Pool::GetBlockOccupancy(UINT64 (&stats)[6])
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    BlockVector* blocks = m_Pimpl->GetBlockVector();
+    MutexLockRead lock(blocks->GetMutex(), m_Pimpl->GetAllocator()->UseMutex());
+    for (size_t i = 0; i < 6; ++i)
+        stats[i] = 0;
+    for (size_t i = 0; i < blocks->GetBlockCount(); ++i)
+    {
+        const BlockMetadata* metadata = blocks->GetBlock(i)->m_pMetadata;
+        const UINT64 free = metadata->GetSumFreeSize();
+        if (metadata->IsEmpty())
+        {
+            ++stats[0];
+            stats[3] += free;
+        }
+        else if (free)
+        {
+            ++stats[1];
+            stats[4] += free;
+            DetailedStatistics detail;
+            ClearDetailedStatistics(detail);
+            metadata->AddDetailedStatistics(detail);
+            stats[5] = D3D12MA_MAX(stats[5], detail.UnusedRangeSizeMax);
+        }
+        else
+            ++stats[2];
+    }
+}
+
 void Pool::SetName(LPCWSTR Name)
 {
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK

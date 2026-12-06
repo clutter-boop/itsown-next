@@ -171,15 +171,9 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
-    *count = 0;
-    *bytes = 0;
-    for (D3D12MA::Pool* pool : heaps->pools) {
-        D3D12MA::Statistics s = {};
-        pool->GetStatistics(&s);
-        *count += s.BlockCount;
-        *bytes += s.BlockBytes;
-    }
+// Empty, partial and full blocks, the free bytes in empty and partial blocks, and the largest
+// raw free range in a partial block, for each pool. Only the periodic memory line walks them.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64 (*stats)[6]) {
+    for (int i = 0; i < 3; ++i)
+        heaps->pools[i]->GetBlockOccupancy(stats[i]);
 }
