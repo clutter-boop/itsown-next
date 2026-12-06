@@ -102,6 +102,19 @@ pub fn skip_heap_shift() -> bool {
     emit::skip_heap_shift()
 }
 
+/// Whether constant and nested `UMin`/`UMax` clamps are folded in
+/// `bitcode::opt` (`LARP_FOLD_CLAMPS`; on by default), for the same line.
+pub fn fold_clamps() -> bool {
+    emit::fold_clamps()
+}
+
+/// Whether contiguous multi-dword raw buffer and table-constant loads are
+/// vectorized into 4-dword loads (`LARP_VECTOR_RAW_LOADS`; on by default),
+/// for the same line.
+pub fn vector_raw_loads() -> bool {
+    emit::vector_raw_loads()
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
