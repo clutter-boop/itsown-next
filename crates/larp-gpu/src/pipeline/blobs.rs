@@ -140,6 +140,18 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
+/// Qualifies the first-use profile, not the blob key. Use the same
+/// vkd3d identity as the blob directory; native DXGI does not expose
+/// the blob header, so use the adapter and available driver metadata.
+pub(super) fn warmup_host() -> String {
+    let capture = if crate::pix::capturing() { "pix" } else { "normal" };
+    if crate::host::on_wine() {
+        format!("{capture}:vkd3d:{}", vkd3d_host().unwrap_or("unknown"))
+    } else {
+        format!("{capture}:native:{}", crate::host::native_pso_adapter().as_deref().unwrap_or("unknown"))
+    }
+}
+
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {

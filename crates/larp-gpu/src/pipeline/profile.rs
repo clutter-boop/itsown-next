@@ -78,15 +78,28 @@ impl Hot {
 }
 
 struct Session {
-    path: PathBuf,
-    hot: Option<Hot>,
+    build: String,
+    cache: OnceLock<Replay>,
+    full_menu_done: AtomicBool,
+    full_render_done: AtomicBool,
     record: Mutex<Profile>,
     window: Window,
     saved: AtomicBool,
     save_lock: Mutex<()>,
 }
 
+struct Replay {
+    path: PathBuf,
+    identity: String,
+    hot: Option<Hot>,
+}
+
 static SESSION: OnceLock<Session> = OnceLock::new();
+static SHADERS: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn use_profile_cache(dir: PathBuf) {
+    let _ = SHADERS.set(dir);
+}
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -100,16 +113,14 @@ pub(super) fn start(build: &str) {
     if !on() {
         return;
     }
-    let Some(dir) = super::blobs::dir() else { return };
-    let path = dir.join(format!("first-use-{build}.txt"));
-    let hot = if super::created::can_replay(dir) {
-        std::fs::read_to_string(&path).ok().and_then(|text| Profile::decode(&text)).and_then(Hot::new)
-    } else {
-        None
-    };
+    if super::blobs::dir().is_none() {
+        return;
+    }
     let _ = SESSION.set(Session {
-        path,
-        hot,
+        build: build.to_owned(),
+        cache: OnceLock::new(),
+        full_menu_done: AtomicBool::new(false),
+        full_render_done: AtomicBool::new(false),
         record: Mutex::new(Profile::default()),
         window: Window::new(),
         saved: AtomicBool::new(false),
@@ -117,17 +128,55 @@ pub(super) fn start(build: &str) {
     });
 }
 
+pub(super) fn collecting() -> bool {
+    SESSION.get().is_some()
+}
+
+/// The first creation starts the feeder after the host's shader limits
+/// are known. A prior trace counts only if a full gate already filled
+/// this translation cache; a codegen upgrade must not move cold work
+/// from the overlay onto the title's first recording threads. Keep the
+/// trace with the translations, so deleting that cache also deletes
+/// the proof, even if the creation history and PSO blobs remain.
+pub(super) fn prepare() {
+    let (Some(s), Some(shaders), Some(pipelines)) =
+        (SESSION.get(), SHADERS.get(), super::blobs::dir()) else { return };
+    let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
+    let identity = format!("{fingerprint} {}", super::blobs::warmup_host());
+    let path = shaders.join(format!("first-use-{}.txt", s.build));
+    let hot = if super::created::can_replay(pipelines) {
+        std::fs::read_to_string(&path).ok()
+            .and_then(|text| Profile::decode_for_cache(&text, &identity)).and_then(Hot::new)
+    } else {
+        None
+    };
+    tracing::info!(cache_identity = %identity, can_replay = hot.is_some(), "pipeline warmup: checked first-use cache");
+    let _ = s.cache.set(Replay { path, identity, hot });
+}
+
 pub(super) fn hot() -> Option<&'static Hot> {
-    SESSION.get()?.hot.as_ref().filter(|_| super::make::hot_replayable() != Some(false))
+    SESSION.get()?.cache.get()?.hot.as_ref().filter(|_| super::make::hot_replayable() != Some(false))
 }
 
 pub(super) fn mode() -> &'static str {
     match SESSION.get() {
-        Some(s) if s.hot.is_some() && super::make::hot_replayable() == Some(true) => "hot",
-        Some(s) if s.hot.is_some() && super::make::hot_replayable().is_none() => "hot_validating",
-        Some(_) => "full_collecting",
+        Some(_) if hot().is_some() && super::make::hot_replayable() == Some(true) => "hot",
+        Some(_) if hot().is_some() => "hot_validating",
+        Some(s) if s.cache.get().is_some_and(|cache| cache.hot.is_some()) => "full_collecting",
+        Some(_) => "full_cache_cold",
         None if on() => "full_unavailable",
         None => "full_disabled",
+    }
+}
+
+/// Do not vouch for the cache from a partial launch or from a full
+/// fallback whose history never finished listing. The menu can release
+/// before a later batch arrives at render-phase creation, so require
+/// both gates before a fresh trace can enable hot replay next time.
+pub(super) fn full_gate_done(menu: bool) {
+    if let Some(s) = SESSION.get() {
+        let done = if menu { &s.full_menu_done } else { &s.full_render_done };
+        done.store(true, Relaxed);
     }
 }
 
@@ -163,7 +212,9 @@ pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
 
 pub(super) fn waiting() -> bool {
     SESSION.get().is_some_and(|s| {
-        !s.saved.load(Relaxed) && s.window.complete(crate::frame::current())
+        !s.saved.load(Relaxed) && s.window.complete(crate::frame::current()) && s.cache.get().is_some()
+            && (super::make::hot_replayable() == Some(true)
+                || (s.full_menu_done.load(Relaxed) && s.full_render_done.load(Relaxed)))
     })
 }
 
@@ -190,6 +241,7 @@ pub(super) fn save() {
         return;
     }
     let Some(s) = SESSION.get() else { return };
+    let Some(cache) = s.cache.get() else { return };
     let _saving = s.save_lock.lock().unwrap_or_else(|e| e.into_inner());
     if s.saved.load(Relaxed) {
         return;
@@ -200,10 +252,10 @@ pub(super) fn save() {
             s.saved.store(true, Relaxed);
             return;
         }
-        (record.encode(), record.before.len(), record.after.len())
+        (record.encode_for_cache(&cache.identity), record.before.len(), record.after.len())
     };
-    let temp = s.path.with_extension("tmp");
-    match std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &s.path)) {
+    let temp = cache.path.with_extension("tmp");
+    match std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &cache.path)) {
         Ok(()) => {
             s.saved.store(true, Relaxed);
             tracing::info!(before, after, "pipeline warmup: first-use profile saved for the next launch");
