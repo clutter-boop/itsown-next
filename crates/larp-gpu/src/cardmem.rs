@@ -324,11 +324,26 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |(pools, all)| {
+        let blocks: u64 = pools.iter().map(|s| s[0] + s[1] + s[2]).sum();
+        let by_pool = ["ordinary", "render and depth targets", "small"]
+            .into_iter()
+            .zip(pools)
+            .map(|(name, [empty, partial, full, empty_bytes, partial_bytes, largest])| {
+                format!(
+                    "{name}: {empty} empty, {partial} partial, {full} full blocks, {} MB free in empty, {:.1} MB free in partial, \
+                     largest partial free range {} KiB",
+                    mb(empty_bytes),
+                    partial_bytes as f64 / (1 << 20) as f64,
+                    largest >> 10,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture; by pool: {by_pool}",
             mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
+            mb(all.saturating_sub(blocks * crate::texheap::BLOCK))
         )
     });
     format!(

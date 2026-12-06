@@ -38,6 +38,21 @@ pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
+
+/// Logs, once at the start, whether each feature that is on by default and
+/// has only an off switch is on, with that switch: so a log always says what
+/// ran, without a look at the environment it was started with. Each one's
+/// own line follows from asking it here.
+pub fn report_defaults() {
+    let state = |on: bool| if on { "on" } else { "off" };
+    tracing::info!(
+        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), zlib requests kept in the DirectStorage \
+         store {} (LARP_DSTORAGE_CACHE_ZLIB=0), physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0)",
+        state(larp_gpu::submission_thread()),
+        state(modules::dstorage::zlib_kept()),
+        state(modules::xmem::commit_on_map()),
+    );
+}
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;

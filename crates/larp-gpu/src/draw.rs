@@ -377,7 +377,9 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The async stride ask also records its origin frame: a list may
+    /// still be recording when the next frame asks for another pass.
+    heap_tables: [(u64, u64, Option<u64>); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -1634,7 +1636,7 @@ struct Picked {
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
 #[derive(Default)]
-struct Picks {
+pub(crate) struct Picks {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -1667,6 +1669,27 @@ struct Picks {
     /// The slots whose view reads a copy.
     views: u32,
 }
+
+pub(crate) fn heap_pass_on_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_HEAP_PASS_SUBMIT").is_ok_and(|v| v.trim() == "0")
+            && crate::submitter::on();
+        if on {
+            tracing::info!("heap pass: on the submission thread (LARP_HEAP_PASS_SUBMIT=0 turns it off)");
+        }
+        on
+    })
+}
+
+/// Placed heaps still run where they are recorded, but share the frame
+/// gate with submitted passes. Do not hold the gate while mirroring.
+pub(crate) fn take_heap_pass_frame(frame: u64) -> bool {
+    static GATE: std::sync::Mutex<crate::heap_pass::Gate> = std::sync::Mutex::new(crate::heap_pass::Gate::new());
+    GATE.lock().unwrap_or_else(|e| e.into_inner()).take(frame)
+}
+
+type HeapSpans = std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>;
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
@@ -2169,7 +2192,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, 0, None); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3040,16 +3063,21 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let mut heaps = [None, None];
+            let mut count = 0;
+            for host in self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
+            {
+                heaps[count] = Some(host.heap.clone());
+                count += 1;
+            }
+            let heaps = &heaps[..count];
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3487,7 +3515,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (list.id(), gpu, None);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -3507,8 +3535,12 @@ impl State {
     /// its host slot and its memory brought up to date when `list` is
     /// submitted. Tables tell us which views a draw reads; nothing tells
     /// us which of the heap's a computed index names, so all of them are
-    /// made ready, once per list.
-    /// shortcut: the buffers are read, not written: what such a shader
+    /// made ready, once per frame. With the submission thread, the first
+    /// submitted list to ask for a new frame makes the live heap ready
+    /// just before planning. A placed heap is made ready while recording:
+    /// keeping its wrapper does not keep the title's allocation.
+    ///
+    /// Shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
@@ -3522,19 +3554,26 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let on_submit = heap_pass_on_submit();
+        let origin = (on_submit && heap.owned()).then(crate::frame::current);
+        let asked = (list.id(), gpu, origin);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
-        // One key per list, as textures have: no title resource is there.
+        // Inline passes keep the existing one ask per list. A deferred
+        // pass belongs to the frame and heap, not to the whole list.
         const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        if origin.is_none() && !list.first_use(ONCE) {
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
+        }
+        if let Some(frame) = origin {
+            list.defer_heap_pass(frame, heap);
+            return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -3543,9 +3582,21 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        let first = if on_submit { take_heap_pass_frame(frame) } else { FRAME.swap(frame, Ordering::Relaxed) != frame };
+        if !first {
             return Some(gpu);
         }
+        Self::run_heap_pass(heap, host, Some(list));
+        Some(gpu)
+    }
+
+    /// Makes the slots and finds the whole set of backing copies. The
+    /// inline pass attaches them here. Submission splices the spans at
+    /// the marker, not at the end of the list.
+    pub(crate) fn run_heap_pass(
+        heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: Option<&HostList>,
+    ) -> HeapSpans {
+        let _zone = larp_tracy::zone_fine!("draw: make heap buffer views");
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -3558,11 +3609,16 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = kept
-            .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
-            .or_default();
+        let (mut kept, mut owned_picks) = if list.is_none() {
+            (None, Some(heap.picks().lock().unwrap_or_else(|e| e.into_inner())))
+        } else {
+            (Some(KEPT.lock().unwrap_or_else(|e| e.into_inner())), None)
+        };
+        let picks = if let Some(kept) = &mut kept {
+            kept.get_or_insert_with(Default::default).entry(std::ptr::from_ref(host) as usize).or_default()
+        } else {
+            owned_picks.as_deref_mut().unwrap()
+        };
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -3647,7 +3703,14 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let mut pins = crate::descriptor::ViewPins::default();
+            let view = handle.and_then(|handle| {
+                if list.is_some() {
+                    host.mirror(index, handle, true)
+                } else {
+                    host.mirror_pinned(index, handle, &mut pins)
+                }
+            });
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -3729,6 +3792,7 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.flatten();
+        drop(owned_picks);
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
@@ -3737,8 +3801,8 @@ impl State {
         // remembered): streamed geometry then drew from stale buffers, and
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way. It runs once a frame (`FRAME`
-        // above) and names each copy once, so each is refreshed whole at
+        // costs some 30 ms a frame this way. It runs once a frame and
+        // names each copy once, so each is refreshed whole at
         // most once a frame. (A map of each copy's last frame used to say
         // so: a look and an insert for each of 6,000 copies a pass, and
         // every copy's number kept for the run.)
@@ -3761,7 +3825,9 @@ impl State {
                     whole_bytes += to - from;
                 }
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            if let Some(list) = list {
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            }
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -3800,7 +3866,7 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
+        spans
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group

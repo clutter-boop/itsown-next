@@ -224,32 +224,45 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
-    // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the object.
-    if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
-        // `unknown` goes here and takes the bytes out again.
+    if let Err(e) = attach(object, Charge::Memory { pool, place, bytes }) {
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
     }
 }
 
-/// A counted object's pool, place and bytes: private data of the object, a
-/// minimal COM object (its first field the table of `IUnknown`'s three
-/// methods) whose last release takes the bytes out.
+static LIVE_PIPELINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static UNTAGGED_PIPELINES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the host object, not the pipeline description or its cache blob.
+/// Keep counting while a list or flight still holds a reference, even if
+/// the cache has let go. The driver gives no byte size for this object.
+pub(crate) fn pipeline(object: &ID3D12PipelineState, compute: bool) {
+    if let Err(e) = attach(object, Charge::Pipeline { compute }) {
+        if UNTAGGED_PIPELINES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(error = %e, "pipeline memory: a host pipeline takes no private data and is not counted (said once)");
+        }
+    }
+}
+
+enum Charge {
+    Memory { pool: Pool, place: Place, bytes: u64 },
+    Pipeline { compute: bool },
+}
+
+fn attach(object: &ID3D12Object, charge: Charge) -> windows::core::Result<()> {
+    let unknown = Tag::charged(charge);
+    // SAFETY: a live object. Its private data lasts until it is destroyed.
+    unsafe { object.SetPrivateDataInterface(&KEY, &unknown) }
+}
+
+/// Private data of the counted object, a minimal COM object whose last
+/// release takes the charge out of the account.
 #[repr(C)]
 struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
-    pool: Pool,
-    place: Place,
-    bytes: u64,
+    charge: Charge,
 }
 
 #[repr(C)]
@@ -265,6 +278,20 @@ static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, re
 const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
 
 impl Tag {
+    fn charged(charge: Charge) -> IUnknown {
+        match charge {
+            Charge::Memory { pool, place, bytes } => add(pool, place, bytes),
+            Charge::Pipeline { compute } => {
+                LIVE_PIPELINES[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), charge }));
+        // SAFETY: a COM object of ours, its first field its method table.
+        // IUnknown owns the initial reference and undoes the charge if
+        // the host does not retain a reference of its own.
+        unsafe { IUnknown::from_raw(tag.cast()) }
+    }
+
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
@@ -290,11 +317,34 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `charged`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            match tag.charge {
+                Charge::Memory { pool, place, bytes } => sub(pool as usize, place as usize, bytes),
+                Charge::Pipeline { compute } => {
+                    LIVE_PIPELINES[usize::from(compute)].fetch_sub(1, Ordering::Relaxed);
+                }
+            }
         }
         left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Charge, LIVE_PIPELINES, Ordering, Tag};
+
+    #[test]
+    fn pipeline_tag_counts_until_its_last_reference_goes() {
+        let live = || LIVE_PIPELINES[1].load(Ordering::Relaxed);
+        let before = live();
+        let local = Tag::charged(Charge::Pipeline { compute: true });
+        let host = local.clone();
+        assert_eq!(live(), before + 1);
+        drop(local);
+        assert_eq!(live(), before + 1);
+        drop(host);
+        assert_eq!(live(), before);
     }
 }
 
@@ -375,6 +425,43 @@ pub fn title_physical_pages(allocated: i64, committed: i64) {
     }
 }
 
+// Cumulative, because the first commits can all finish before the first
+// frame reports. The time in the table includes the time in these calls.
+static PHYSICAL_COMMIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PHYSICAL_LOCK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A first-view commit attempt: bytes newly committed (not the full view),
+/// time in the Windows commit call, and whether the call was refused.
+pub fn title_physical_commit(bytes: u64, ns: u64, refused: bool) {
+    for (counter, by) in PHYSICAL_COMMIT.iter().zip([1, bytes, ns, u64::from(refused)]) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+}
+
+/// Time the physical-page table was held, not time waiting to acquire it.
+pub fn title_physical_lock(ns: u64) {
+    PHYSICAL_LOCK[0].fetch_add(1, Ordering::Relaxed);
+    PHYSICAL_LOCK[1].fetch_add(ns, Ordering::Relaxed);
+    PHYSICAL_LOCK[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+fn physical_work() -> String {
+    let [calls, bytes, ns, refused] = PHYSICAL_COMMIT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [locks, held, longest] = PHYSICAL_LOCK.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if locks == 0 {
+        return String::new();
+    }
+    format!(
+        "; physical page work since the start: {calls} first-view commit attempts ({refused} refused), {:.1} MB newly \
+         committed, {:.2} ms in Windows commit calls; the physical page table held {locks} times for {:.2} ms \
+         (longest {:.2} ms)",
+        bytes as f64 / (1 << 20) as f64,
+        ns as f64 / 1e6,
+        held as f64 / 1e6,
+        longest as f64 / 1e6,
+    )
+}
+
 /// The title's write-combined heap as its allocator counts it: bytes
 /// handed out, the heap's size, and the largest allocation made so far.
 /// Zeros before the title made the heap.
@@ -415,6 +502,20 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+    pipeline_line();
+}
+
+fn pipeline_line() {
+    let [graphics, compute] = LIVE_PIPELINES.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [containers, container_bytes, translations, translated_bytes] = crate::pipeline::kept();
+    let untagged = UNTAGGED_PIPELINES.load(Ordering::Relaxed);
+    tracing::info!(
+        "pipeline memory: {graphics} graphics and mesh host pipelines and {compute} compute host pipelines live \
+         (driver bytes not known, {untagged} tag refusals since the start); the layer keeps {containers} shader \
+         containers ({:.1} MB) and {translations} translations ({:.1} MB of host code)",
+        container_bytes as f64 / (1 << 20) as f64,
+        translated_bytes as f64 / (1 << 20) as f64,
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
@@ -467,7 +568,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}{staging}; {}{}{}{}; host \
-         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}",
+         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -513,6 +614,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(allocated),
                 mb(committed)
             ),
-        }
+        },
+        physical_work(),
     );
 }
