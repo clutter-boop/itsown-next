@@ -942,7 +942,28 @@ const DRAWS: &str = "draws: ";
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
+        // Each program with what in its translation bears on two changes
+        // under consideration: reads of title memory by address (through
+        // the copies' directory, per access) and the constant views of
+        // its tables it reads (raw loads from the heap view, not the
+        // host's constant path). The heaviest pipelines of a run then say
+        // which of the two would reach the card's time.
+        let programs: Vec<Cow<'static, str>> = p
+            .stages
+            .iter()
+            .map(|s| {
+                let host = &s.translated().host;
+                let by_address = host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY);
+                let constants = host.constant_reads.len();
+                let name = program(s.shader.stage, &s.shader.hash);
+                match (by_address, constants) {
+                    (false, 0) => name,
+                    (true, 0) => Cow::Owned(format!("{name} [by address]")),
+                    (false, n) => Cow::Owned(format!("{name} [{n} table constant views]")),
+                    (true, n) => Cow::Owned(format!("{name} [by address, {n} table constant views]")),
+                }
+            })
+            .collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
             (true, false) => programs.join(" + "),
