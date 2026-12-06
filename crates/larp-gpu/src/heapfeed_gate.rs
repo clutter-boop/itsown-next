@@ -1,3 +1,9 @@
+use std::ffi::OsStr;
+
+pub(crate) fn upload_enabled(value: Option<&OsStr>) -> bool {
+    value != Some(OsStr::new("0"))
+}
+
 /// The fed heap has only one copy, even through its alternate element grids.
 /// A direct CPU write must not reach either an unfinished submission or a
 /// range a pending staged update will later overwrite with older bytes.
@@ -21,7 +27,17 @@ impl Gate {
 
 #[cfg(test)]
 mod tests {
-    use super::Gate;
+    use super::{Gate, upload_enabled};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_zero_disables_upload() {
+        assert!(upload_enabled(None));
+        for value in ["", "1", "false", "00"] {
+            assert!(upload_enabled(Some(OsStr::new(value))));
+        }
+        assert!(!upload_enabled(Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn direct_writes_resume_only_after_the_submission_and_its_copies() {

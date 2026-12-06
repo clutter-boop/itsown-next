@@ -290,11 +290,11 @@ static MAPPED: AtomicBool = AtomicBool::new(false);
 /// mapped heap (not including its first fill).
 static MAPPED_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether to try GPU upload heaps for the feed and track submissions
-/// from the start, before the first fill can publish a mapping.
+/// On x86-64, try GPU upload heaps by default unless `LARP_UPLOAD_HEAP=0`.
+/// Track submissions from the start, before the first fill can publish a mapping.
 pub(crate) fn upload_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_arch = "x86_64") && std::env::var_os("LARP_UPLOAD_HEAP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| cfg!(target_arch = "x86_64") && gate::upload_enabled(std::env::var_os("LARP_UPLOAD_HEAP").as_deref()))
 }
 
 /// Marks a submission that can access the mapped heap, before it sends
@@ -472,8 +472,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<usize>) -> bool {
         drop(made);
         if mapped.is_some() {
             tracing::info!(
-                "LARP_UPLOAD_HEAP=1: the title's graphics heap {start:#x}+{len:#x} is mapped in a GPU upload heap; \
-                 first fill written directly, later announcements staged whenever a submission or earlier copy is pending"
+                "fed graphics heap: GPU upload heap on by default; LARP_UPLOAD_HEAP=0 turns it off"
             );
             return true;
         }
@@ -1603,7 +1602,7 @@ pub(crate) fn line(frames: f64) {
     if mapped {
         let [direct, staged] = MAPPED_BYTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         tracing::info!(
-            "the fed graphics heap's GPU upload path per frame: {:.2} MB written directly, {:.2} MB queued for copies",
+            "fed graphics heap: wrote {:.2} MB directly per frame, queued {:.2} MB for copies per frame",
             mb(direct), mb(staged)
         );
     }

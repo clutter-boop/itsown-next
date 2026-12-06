@@ -2010,8 +2010,12 @@ impl Shadow {
         let pool = crate::hostmem::Pool::FedHeap;
         let mut mapped = None;
         if crate::heapfeed::upload_requested() {
+            let fallback = |reason: &str| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("fed graphics heap: {reason}; using the copy queue"));
+            };
             if !host.gpu_upload_heap_supported() {
-                tracing::info!("LARP_UPLOAD_HEAP=1: GPUUploadHeapSupported is unavailable; the fed graphics heap uses the copy queue");
+                fallback("GPU upload heaps are not supported");
             } else {
                 mapped = host.uav_buffer_in_heap(pool, size, D3D12_HEAP_TYPE_GPU_UPLOAD).and_then(|(buffer, heap)| {
                     let mut data = std::ptr::null_mut();
@@ -2021,7 +2025,7 @@ impl Shadow {
                     (!data.is_null()).then_some((buffer, heap, Some(data as usize)))
                 });
                 if mapped.is_none() {
-                    tracing::info!("LARP_UPLOAD_HEAP=1: could not create and map the fed graphics heap's placed UAV; using the copy queue");
+                    fallback("could not create or map the GPU upload buffer");
                 }
             }
         }
