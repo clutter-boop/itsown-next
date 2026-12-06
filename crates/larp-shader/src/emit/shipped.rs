@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use super::bitcode::{Attr, Bin, Term, V};
-use super::shader::{Shader, USER_GROUP_BASE};
+use super::shader::{Shader, USER_GROUP_BASE, USER_VIEW_BIAS};
 use super::{HostShader, UserData};
 use crate::bitread::{Entry, ReadError, Reader, Record};
 use crate::native::StageIo;
@@ -449,7 +449,8 @@ struct Lower<'a> {
     reached: [bool; 16],
     at: usize,
     stored: bool,
-    base_handle: Option<V>,
+    user_data: Vec<UserData>,
+    user_row: Option<V>,
 }
 
 impl Lower<'_> {
@@ -472,6 +473,49 @@ impl Lower<'_> {
 
     fn block(&self) -> usize {
         self.blocks[self.at]
+    }
+
+    /// The host supplies the dispatch base and the root view's byte bias in
+    /// one constant-buffer row. Read it in the entry so a value used by stores
+    /// on different paths needs only one load.
+    fn user_word(&mut self, kind: u32, slot: u8) -> V {
+        let root = RootType::Other(kind);
+        let index = if let Some(word) = self
+            .user_data
+            .iter()
+            .find(|u| u.root == root && u.slot == slot)
+        {
+            word.index
+        } else {
+            let index = self.user_data.len() as u32;
+            self.user_data.push(UserData {
+                index,
+                slot,
+                root,
+                dword: 0,
+            });
+            self.s.user_data = index + 1;
+            index
+        };
+        let entry = self.s.entry;
+        let row = match self.user_row {
+            Some(row) => row,
+            None => {
+                let h = self.s.user_data_handle();
+                let zero = self.s.m.i32(0);
+                let row = self.s.op(
+                    entry,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, zero],
+                );
+                self.user_row = Some(row);
+                row
+            }
+        };
+        self.s.m.extract(entry, row, index)
     }
 
     fn forward(&mut self, target: u64) -> Result<usize> {
@@ -646,25 +690,7 @@ impl Lower<'_> {
                     // Direct and indirect dispatches of more than the host's X
                     // limit may be split. SV_DispatchThreadID advances by the
                     // number of skipped groups times the group's X width.
-                    let h = match self.base_handle {
-                        Some(h) => h,
-                        None => {
-                            let h = self.s.user_data_handle();
-                            self.s.user_data = 1;
-                            self.base_handle = Some(h);
-                            h
-                        }
-                    };
-                    let row = self.s.m.i32(0);
-                    let r = self.s.op(
-                        b,
-                        "cbufferLoadLegacy.i32",
-                        Attr::ReadOnly,
-                        self.s.t.cbuf_ret,
-                        59,
-                        &[h, row],
-                    );
-                    let mut base = self.s.m.extract(b, r, 0);
+                    let mut base = self.user_word(USER_GROUP_BASE, 0);
                     if opcode == 93 {
                         let x = self.s.m.i32(self.threads[0]);
                         base = self.s.m.bin(b, Bin::Mul, base, x);
@@ -700,6 +726,11 @@ impl Lower<'_> {
                     return Err("unsupported DXIL raw store mask or alignment");
                 }
                 let offset = offset.i32(&mut self.s)?;
+                // The raw UAV starts at the preceding 16-byte boundary of
+                // the host copy. Apply the same bind-time remainder as the
+                // GFX10 path, before the raw-access clamp in Shader::op.
+                let bias = self.user_word(USER_VIEW_BIAS, self.slot);
+                let offset = self.s.m.bin(b, Bin::Add, offset, bias);
                 let h = self.s.root_uav_handle(self.slot);
                 let mut args = vec![h, offset, self.s.m.undef(self.s.t.i32)];
                 for (i, v) in [a, c, d, e].into_iter().enumerate() {
@@ -800,21 +831,16 @@ fn translate_program(dxil: &DxilProgram<'_>, programs: &[NativeProgram]) -> Resu
         blocks: Vec::new(),
         at: 0,
         stored: false,
-        base_handle: None,
+        user_data: Vec::new(),
+        user_row: None,
         reached: std::array::from_fn(|i| i == 0),
     };
     lower.s.threads = Some(io.threads);
     lower.lower()?;
-    let user_data = lower.base_handle.map(|_| UserData {
-        index: 0,
-        slot: 0,
-        root: RootType::Other(USER_GROUP_BASE),
-        dword: 0,
-    });
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lower.s.finish(),
-        user_data: user_data.into_iter().collect(),
+        user_data: lower.user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),

@@ -247,6 +247,60 @@ fn remaps_dxc_raw_buffer_kernels_to_the_layer_binding() {
 }
 
 #[test]
+fn applies_the_bound_root_uav_bias_to_the_raw_store_offset() {
+    let p = DxilProgram::parse(CS_66).unwrap();
+    let out = translate_program(&p, &[native()]).unwrap();
+    let bias = out
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(USER_VIEW_BIAS))
+        .unwrap();
+    assert_eq!((bias.slot, bias.dword), (3, 0));
+    assert_ne!(
+        bias.index,
+        out.user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(USER_GROUP_BASE))
+            .unwrap()
+            .index
+    );
+    let c = Container::parse(&out.dxil).unwrap();
+    let p = DxilProgram::parse(c.part(FourCC::DXIL).unwrap().data).unwrap();
+    let m = Module::read(p.bitcode).unwrap();
+    // Convert the emitted value deltas back to ids. The store must use
+    // the clamped sum of its original offset and the extracted bias.
+    let base = m.functions.len() + m.constants.len() + m.local_constants.len();
+    let mut next = base;
+    let mut bias_values = Vec::new();
+    let mut biased_offsets = Vec::new();
+    let mut clamped_offsets = Vec::new();
+    for rec in &m.body {
+        let id = |delta: u64| next - delta as usize;
+        match (rec.code, rec.ops.as_slice()) {
+            (26, [_, index]) if *index == u64::from(bias.index) => bias_values.push(next),
+            (2, [a, b, 0]) if [id(*a), id(*b)].iter().any(|v| bias_values.contains(v)) => {
+                biased_offsets.push(next);
+            }
+            (34, [_, 32768, _, callee, _, args @ ..]) => {
+                match (m.symbols[&id(*callee)].as_str(), args) {
+                    ("dx.op.binary.i32", [offset, _]) if biased_offsets.contains(&id(*offset)) => {
+                        clamped_offsets.push(next)
+                    }
+                    ("dx.op.rawBufferStore.i32", [_, offset, ..]) => {
+                        assert!(clamped_offsets.contains(&id(*offset)));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        next += usize::from(matches!(rec.code, 2 | 26 | 28 | 34));
+    }
+    panic!("fixture's raw store not found");
+}
+
+#[test]
 fn refuses_incompatible_native_interface() {
     let p = DxilProgram::parse(CS_66).unwrap();
     let mut n = native();
@@ -281,7 +335,8 @@ fn refuses_console_declarations_and_unknown_instructions() {
         blocks: Vec::new(),
         at: 0,
         stored: false,
-        base_handle: None,
+        user_data: Vec::new(),
+        user_row: None,
         reached: std::array::from_fn(|i| i == 0),
     };
     assert_eq!(lower.lower(), Err(UNKNOWN));
