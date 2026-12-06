@@ -398,7 +398,6 @@ impl Module {
             if back_edges.is_empty() {
                 continue;
             }
-            let latches = back_edges.clone();
 
             // Collect natural loop blocks via reverse DFS from back-edge sources.
             let mut in_loop = vec![false; n];
@@ -438,20 +437,28 @@ impl Module {
             loop {
                 let mut moved = false;
                 for &b in &loop_blocks {
-                    // Reads are hoisted only from blocks every iteration runs.
-                    let every_iteration = latches.iter().all(|&l| dominates(&tree.idom, b, l));
+                    // Only the loop header `h` is guaranteed to execute on entry
+                    // from `pre` (before any loop-exit or descriptor-kind guard).
+                    let guaranteed = b == h;
                     let mut keep = Vec::with_capacity(self.blocks[b].body.len());
                     let body = std::mem::take(&mut self.blocks[b].body);
                     for i in body {
                         let hoistable = match self.class(&effects, i) {
                             Effect::Pure => {
-                                let is_div = matches!(
-                                    self.insts[i as usize].op,
-                                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _)
-                                );
-                                !is_div || every_iteration
+                                let needs_guard = match self.insts[i as usize].op {
+                                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _) => true,
+                                    Op::Call(f, _) => {
+                                        let name = &self.funcs[f as usize].name;
+                                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                                        self.funcs[f as usize].attr == Some(Attr::ReadOnly)
+                                            || name.starts_with("createHandle")
+                                            || name.starts_with("annotateHandle")
+                                    }
+                                    _ => false,
+                                };
+                                !needs_guard || guaranteed
                             }
-                            Effect::Reads if allow_fixed && every_iteration => {
+                            Effect::Reads if allow_fixed && guaranteed => {
                                 self.fixed_read(i, every_fixed)
                             }
                             _ => false,
@@ -1391,5 +1398,71 @@ mod licm_tests {
         assert_eq!(m.blocks[pre].body.len(), before_pre + 3);
         // `next`, `cond`, and `discard` remain in `header`.
         assert_eq!(m.blocks[header].body.len(), 3);
+    }
+
+    #[test]
+    fn does_not_speculate_cbv_or_buffer_reads_from_non_header_loop_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let cb_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let ft_cbv = m.func_ty(cb_ret, vec![i32t, handle, i32t]);
+        let ft_load = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i1t]);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ft_heap, Some(Attr::ReadNone), false);
+        let f_cbv = m.function("dx.op.cbufferLoadLegacy.f32", ft_cbv, Some(Attr::ReadOnly), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ft_load, Some(Attr::ReadOnly), false);
+        let f_sink = m.function("dx.op.discard", ft_sink, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let header = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let false_v = m.bool(false);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let iu = m.undef(i32t);
+
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let op_cbv = m.i32(59);
+        let op_load = m.i32(139);
+
+        let n = m.call(pre, f_in, vec![op_tid, zero]);
+        let h = m.call(pre, f_heap, vec![op_heap, zero, false_v, false_v]);
+        m.terminate(pre, Term::Br(header));
+
+        // Header checks loop bound `idx < n` before entering `body`.
+        let idx = m.phi(header, i32t);
+        let cond = m.cmp(header, pred::IULT, idx, n);
+        m.terminate(header, Term::CondBr(cond, body, exit));
+
+        // `body` dominates the back edge but is skipped when `n == 0`:
+        // neither CBV nor rawBufferLoad may be hoisted into `pre`.
+        let _cb = m.call(body, f_cbv, vec![op_cbv, h, zero]);
+        let _rb = m.call(body, f_load, vec![op_load, h, zero, iu, mask1, align4]);
+        let next = m.bin(body, Bin::Add, idx, one);
+        m.call(body, f_sink, vec![cond]);
+        m.set_phi(idx, vec![(zero, pre), (next, body)]);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        let before_pre = m.blocks[pre].body.len();
+        m.optimise(REUSE | FIXED);
+
+        assert_eq!(m.blocks[pre].body.len(), before_pre);
+        assert_eq!(m.blocks[body].body.len(), 4);
     }
 }
