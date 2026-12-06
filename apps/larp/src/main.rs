@@ -145,6 +145,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    exit_quietly_when_stdout_closes();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
@@ -215,10 +216,34 @@ fn show_config() -> Result<()> {
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
+    let paths = if paths.is_empty() {
+        let game = larp_core::Config::load()?.game_dir;
+        anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
+        game.into_iter().collect()
+    } else {
+        paths
+    };
+    for p in &paths {
+        anyhow::ensure!(p.exists(), "{} does not exist", p.display());
     }
-    let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
+    Ok(paths)
+}
+
+/// A reader that stops early (`victory.exe inspect ... | head`) closes our
+/// stdout, and `println!` then panics; end the program as a closed pipe ends
+/// any other command-line tool instead.
+fn exit_quietly_when_stdout_closes() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        if message.starts_with("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
 }
