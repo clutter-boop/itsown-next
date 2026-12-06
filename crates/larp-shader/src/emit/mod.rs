@@ -271,6 +271,10 @@ pub struct HostShader {
     /// those left out where no LDS write can lie since the halves last met
     /// (`lower::lds_left_out`). Zero for every other program.
     pub lds_meetings: [u32; 2],
+    /// Static sites where the translation emits a title-memory directory lookup, and how
+    /// many are in cycles of its lowered console control flow. A wide scalar load may
+    /// emit more than one lookup. These are not counts of executions on the card.
+    pub memory_sites: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -388,6 +392,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        memory_sites: [0; 2],
     })
 }
 
@@ -1000,6 +1005,7 @@ fn emit_program(
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
+        memory_sites: l.memory_sites,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };

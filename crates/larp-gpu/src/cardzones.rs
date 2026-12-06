@@ -952,15 +952,27 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             .stages
             .iter()
             .map(|s| {
-                let host = &s.translated().host;
-                let by_address = host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY);
-                let constants = host.constant_reads.len();
+                let translated = s.translated();
+                let host = &translated.host;
                 let name = program(s.shader.stage, &s.shader.hash);
-                match (by_address, constants) {
-                    (false, 0) => name,
-                    (true, 0) => Cow::Owned(format!("{name} [by address]")),
-                    (false, n) => Cow::Owned(format!("{name} [{n} table constant views]")),
-                    (true, n) => Cow::Owned(format!("{name} [by address, {n} table constant views]")),
+                let constants = host.constant_reads.len();
+                if translated.replaced {
+                    let directory = if crate::shader_replace::binds_title_directory(&s.shader.hash, s.shader.stage) {
+                        ", binds by-address directory"
+                    } else {
+                        ""
+                    };
+                    return Cow::Owned(match constants {
+                        0 => format!("{name} [replacement{directory}]"),
+                        n => format!("{name} [replacement{directory}, {n} translated table constant views]"),
+                    });
+                }
+                let [sites, loops] = host.memory_sites;
+                match (sites, constants) {
+                    (0, 0) => name,
+                    (0, n) => Cow::Owned(format!("{name} [{n} table constant views]")),
+                    (_, 0) => Cow::Owned(format!("{name} [by address: {sites} sites, {loops} in loops]")),
+                    (_, n) => Cow::Owned(format!("{name} [by address: {sites} sites, {loops} in loops, {n} table constant views]")),
                 }
             })
             .collect();
