@@ -709,11 +709,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// `LARP_XMEM_COMMIT_ON_MAP=1`: every allocation of physical pages is a
+/// On by default (`LARP_XMEM_COMMIT_ON_MAP=0` turns it off; any other
+/// value, or none, leaves it on): every allocation of physical pages is a
 /// reserved section whose pages are committed when a view first shows them
 /// ([`commit`]), as the alias pool's are never and as the fallback for a
 /// section that cannot be committed whole already does; off, a section is
-/// committed whole when the title allocates it.
+/// committed whole when the title allocates it. The `=0` is the escape
+/// hatch for a run whose mappings fail at their first commit (below).
 ///
 /// Why: a pagefile-backed section committed whole is charged to the
 /// system's commit for every byte at once, whether the title ever maps the
@@ -732,17 +734,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// `VirtualAlloc` per new view while it holds the mapping table (pages
 /// already committed are skipped by their bits, so only first mappings pay).
 /// A commit refused then (the system's commit at its limit) fails that
-/// mapping call where today the title's allocation would have failed at
+/// mapping call where, off, the title's allocation would have failed at
 /// start; `commit` says so with the system's figures. Nothing is
 /// decommitted: a mapped section's pages cannot be given back through a
 /// view, so this saves the pages never mapped, not those mapped once.
-fn commit_on_map() -> bool {
+pub fn commit_on_map() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_XMEM_COMMIT_ON_MAP").is_ok_and(|v| v.trim() == "1");
+        let on = !std::env::var("LARP_XMEM_COMMIT_ON_MAP").is_ok_and(|v| v.trim() == "0");
         if on {
             tracing::info!(
-                "LARP_XMEM_COMMIT_ON_MAP=1: physical pages are reserved sections, each page committed when it is first mapped"
+                "physical pages: reserved sections, each page committed when it is first mapped (on by default; \
+                 LARP_XMEM_COMMIT_ON_MAP=0 turns it off)"
             );
         }
         on

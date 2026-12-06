@@ -1,4 +1,5 @@
-//! The submission thread (`LARP_SUBMIT_THREAD=1`; off by default): the
+//! The submission thread (on by default; `LARP_SUBMIT_THREAD=0` turns it
+//! off): the
 //! title's submissions prepared and sent to the card on a thread of the
 //! layer's, in the order they were made, instead of inside the title's
 //! `ExecuteCommandLists` (design: `docs/design/async-submit.md`).
@@ -59,15 +60,18 @@ pub(crate) struct Moved<T>(pub(crate) T);
 // SAFETY: see above; the value is used by one thread at a time.
 unsafe impl<T> Send for Moved<T> {}
 
-/// Whether the submission thread is on (`LARP_SUBMIT_THREAD=1`), with
-/// submissions sent ahead.
+/// Whether the submission thread is on: by default, with submissions sent
+/// ahead (`crate::host::late`, so not with `LARP_GPU_TIMING`), unless
+/// `LARP_SUBMIT_THREAD=0`; any other value, or none, leaves it on. The `=0`
+/// is the escape hatch for an A/B run or an ordering bug (a hang, a wrong
+/// fence): it puts every submission back inside the title's call.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_SUBMIT_THREAD").is_ok_and(|v| v.trim() == "1") && crate::host::late();
+        let on = !std::env::var("LARP_SUBMIT_THREAD").is_ok_and(|v| v.trim() == "0") && crate::host::late();
         if on {
             tracing::info!(
-                "submissions: prepared and sent on the layer's submission thread, in order (LARP_SUBMIT_THREAD=1)"
+                "submissions: prepared and sent on the layer's submission thread, in order (on by default; LARP_SUBMIT_THREAD=0 turns it off)"
             );
         }
         on
