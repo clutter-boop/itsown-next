@@ -108,13 +108,6 @@ pub fn fold_clamps() -> bool {
     emit::fold_clamps()
 }
 
-/// Whether contiguous multi-dword raw buffer and table-constant loads are
-/// vectorized into 4-dword loads (`LARP_VECTOR_RAW_LOADS`; on by default),
-/// for the same line.
-pub fn vector_raw_loads() -> bool {
-    emit::vector_raw_loads()
-}
-
 /// Whether loop-invariant pure and fixed-read ops are hoisted in
 /// `bitcode::opt` (`LARP_SHADER_LICM`; on by default), for the same line.
 pub fn shader_licm() -> bool {
@@ -132,5 +125,4 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SKIP_HEAP_SHIFT",
-    "LARP_VECTOR_RAW_LOADS",
 ];

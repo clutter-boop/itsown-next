@@ -234,20 +234,6 @@ pub(crate) fn fold_clamps() -> bool {
     })
 }
 
-/// Whether contiguous multi-dword raw buffer and table-constant loads are
-/// chunked into 4-dword `rawBufferLoad.f32` calls (`LARP_VECTOR_RAW_LOADS`,
-/// on by default; `0` restores 1-dword scalar loads).
-pub(crate) fn vector_raw_loads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_VECTOR_RAW_LOADS")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some("0")
-    })
-}
-
 /// Whether `bitcode::opt` hoists loop-invariant pure and fixed-read
 /// instructions into dedicated loop preheaders (`LARP_SHADER_LICM`, on by
 /// default; `0` disables).

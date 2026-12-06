@@ -55,8 +55,7 @@ pub fn report_defaults() {
          write-watch askings split by reservation {} (LARP_WATCH_SPLIT=0), the Reflex sleep before the game tick {} \
          (LARP_REFLEX_SLEEP=0), hardware f16 narrowing toward zero in shaders {} (LARP_HW_F16_RTZ=0), the heap slot \
          shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), constant and nested shader UMin/UMax clamps \
-         folded {} (LARP_FOLD_CLAMPS=0), multi-dword raw buffer and table-constant loads vectorized {} \
-         (LARP_VECTOR_RAW_LOADS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=0), \
+         folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=0), \
          the DXIL survey {} (LARP_DXIL_SURVEY=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0)",
@@ -73,7 +72,6 @@ pub fn report_defaults() {
         state(larp_gpu::hw_f16_rtz()),
         state(larp_gpu::skip_heap_shift()),
         state(larp_gpu::fold_clamps()),
-        state(larp_gpu::vector_raw_loads()),
         state(larp_gpu::shader_licm()),
         state(larp_gpu::dxil_survey()),
         state(modules::gameinput::park_idle_rumble()),

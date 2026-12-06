@@ -185,10 +185,6 @@ pub fn skip_heap_shift() -> bool {
 pub fn fold_clamps() -> bool {
     larp_shader::fold_clamps()
 }
-/// [`larp_shader::vector_raw_loads`], for the same line.
-pub fn vector_raw_loads() -> bool {
-    larp_shader::vector_raw_loads()
-}
 /// [`larp_shader::shader_licm`], for the same line.
 pub fn shader_licm() -> bool {
     larp_shader::shader_licm()
