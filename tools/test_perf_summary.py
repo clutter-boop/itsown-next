@@ -29,7 +29,7 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertIn("median 25.00", rows["1% low"])
         self.assertEqual(rows["Pagefile growth (commit limit increases)"], "1: +1,000 MB")
         self.assertIn("peak 900/1,000 MB (90.0%)", rows["Card memory / budget"])
-        self.assertEqual(rows["Slow calls ≥100 ms"], MISSING)
+        self.assertEqual(rows["Slow calls >=100 ms"], MISSING)
 
     def test_current_telemetry(self):
         rows = summarize([
@@ -63,7 +63,7 @@ class PerfSummaryTests(unittest.TestCase):
             "placed texture sizes: small sample agreed at 1024 bytes",
             "heap pass: on the submission thread (LARP_HEAP_PASS_SUBMIT=0 turns it off)",
         ])
-        self.assertIn("at least 3 (1 detailed, 2 rate-limited); longest 130 ms", rows["Slow calls ≥100 ms"])
+        self.assertIn("at least 3 (1 detailed, 2 rate-limited); longest 130 ms", rows["Slow calls >=100 ms"])
         self.assertTrue(rows["Dominant slow-call buckets (logged only)"].startswith("host calls 70 ms"))
         self.assertIn("min free RAM 820 MB", rows["PC commit at slow calls"])
         self.assertEqual(rows["GPU queue time"], "graphics 18.00, compute 2.00 ms/frame")

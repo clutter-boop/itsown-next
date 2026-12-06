@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 from statistics import mean, median
+import sys
 
 
 MISSING = "not in log"
@@ -57,7 +58,7 @@ def memory_summary(samples):
     percent = f" ({used / limit:.1%})" if limit else ""
     return (
         f"peak {used:,}/{limit:,} MB{percent}; "
-        f"start {first[0]:,}/{first[1]:,} → end {last[0]:,}/{last[1]:,} MB"
+        f"start {first[0]:,}/{first[1]:,} to end {last[0]:,}/{last[1]:,} MB"
     )
 
 
@@ -165,7 +166,7 @@ def summarize(lines):
                 f"exact not in log; FPS proxy (1000/window p99): "
                 f"median {1000 / median(p99):.2f}, worst {1000 / max(p99):.2f}"
             )
-    rows["Slow calls ≥100 ms"] = (
+    rows["Slow calls >=100 ms"] = (
         f"at least {slow_lines + slow_suppressed:,} ({slow_lines:,} detailed, {slow_suppressed:,} rate-limited); "
         f"longest {slow_max:,} ms" if slow_lines else MISSING
     )
@@ -248,4 +249,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()
