@@ -5,6 +5,7 @@ Compare runs: python3 tools/perf_summary.py game.log --baseline baseline.log
 Each file should contain one run. All logged windows, including startup
 and loading, are included. The log has window quantiles, not frame samples:
 window quantiles can be compared, but an exact run-wide 1% low cannot.
+Single-interval stalls are reported separately using the meter's ms/frame.
 """
 
 import argparse
@@ -67,6 +68,8 @@ def memory_summary(samples):
 def summarize(lines):
     dates, present_dates, presents = [], [], []
     has_interval_report = False
+    frame_reports = 0
+    single_gaps = []
     single_intervals = single_intervals_since_last = 0
     commit, card, slow_commit, slow_free = [], [], [], []
     slow_buckets, card_work = Counter(), Counter()
@@ -97,10 +100,16 @@ def summarize(lines):
             has_interval_report = True
             single_intervals += single_intervals_since_last
             single_intervals_since_last = 0
-        elif FRAME_REPORT.match(msg):
+        elif match := FRAME_REPORT.match(msg):
             # The meter prints quantiles only for windows with at least two intervals.
-            if presents and not has_interval_report:
-                single_intervals_since_last += 1
+            if not has_interval_report:
+                if presents:
+                    single_intervals_since_last += 1
+                # After the first FPS report, a window with no quantiles had one present,
+                # so the meter's last frame time estimates the missing present interval.
+                if frame_reports:
+                    single_gaps.append(float(match[2]))
+            frame_reports += 1
             has_interval_report = False
         elif match := SLOW.match(msg):
             _, ms, buckets, pc, more, longest = match.groups()
@@ -184,6 +193,12 @@ def summarize(lines):
                 f"exact not in log; FPS proxy (1000/window p99): "
                 f"median {median(fps_lows):.2f}, worst {min(fps_lows):.2f}"
             )
+    rows["Single-interval stalls (>100 ms)"] = MISSING
+    if frame_reports > 1:
+        stalls = sum(ms > 100 for ms in single_gaps)
+        rows["Single-interval stalls (>100 ms)"] = f"{stalls} of {len(single_gaps)}"
+        if single_gaps:
+            rows["Single-interval stalls (>100 ms)"] += f"; worst ~{max(single_gaps) / 1000:.2f} s (from meter ms/frame)"
     rows["Slow calls >=100 ms"] = (
         f"at least {slow_lines + slow_suppressed:,} ({slow_lines:,} detailed, {slow_suppressed:,} rate-limited); "
         f"longest {slow_max:,} ms" if slow_lines else MISSING

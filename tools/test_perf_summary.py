@@ -128,6 +128,17 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertEqual(rows["Average FPS"], "15.00 between first and last present reports")
         self.assertEqual(rows["Frames reported"], "298 present intervals in 2 windows")
 
+    def test_single_interval_stalls_are_reported_separately_from_window_quantiles(self):
+        rows = summarize([
+            "30.0 fps, 33.3 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB;",
+            "times between presents over 149 frames: shortest 0.7 ms, median 33.1, "
+            "95th percentile 34.0, 99th 40.0, longest 80.0;",
+            "30.0 fps, 33.3 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB;",
+            "0.1 fps, 8000.0 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB;",
+        ])
+        self.assertEqual(rows["Windows with gap >100 ms"], "0 of 1 (0.0%)")
+        self.assertEqual(rows["Single-interval stalls (>100 ms)"], "1 of 1; worst ~8.00 s (from meter ms/frame)")
+
 
 if __name__ == "__main__":
     unittest.main()
