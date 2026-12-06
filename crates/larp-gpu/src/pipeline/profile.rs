@@ -142,7 +142,12 @@ pub(super) fn prepare() {
     let (Some(s), Some(shaders), Some(pipelines)) =
         (SESSION.get(), SHADERS.get(), super::blobs::dir()) else { return };
     let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
-    let identity = format!("{fingerprint} {}", super::blobs::warmup_host());
+    // The fingerprint is shared by release and diagnostics. The latter
+    // uses separate translation entries for shaders with counted ray
+    // sites; qualify the warmup proof with the same switch that controls
+    // that per-shader key bit (`emit::differs_by_diagnostics`).
+    let counted_sites = larp_shader::emit::sites::counted();
+    let identity = format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host());
     let path = shaders.join(format!("first-use-{}.txt", s.build));
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
