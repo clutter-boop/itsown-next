@@ -353,6 +353,28 @@ pub fn title_wc_heap(allocator: usize) {
     TITLE_WC_HEAP.store(allocator as u64, Ordering::Relaxed);
 }
 
+/// The title's physical pages (`larp_hle` xmem, `XMemAllocatePhysicalPages`)
+/// alive now, in bytes: allocated, and committed of them. Each allocation
+/// is a pagefile-backed section, charged to the system's commit for what
+/// is committed of it and not counted in this process's private bytes
+/// (the "committed (private)" of the memory line): these two are the
+/// share of the system's commit the process line leaves out. The alias
+/// pool's pages, never committed, are left out of both.
+static TITLE_PHYSICAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title's physical pages changed by `allocated` bytes allocated and
+/// `committed` bytes committed (negative when a section goes), for the
+/// line ([`TITLE_PHYSICAL`]).
+pub fn title_physical_pages(allocated: i64, committed: i64) {
+    for (figure, by) in TITLE_PHYSICAL.iter().zip([allocated, committed]) {
+        if by >= 0 {
+            figure.fetch_add(by as u64, Ordering::Relaxed);
+        } else {
+            figure.fetch_sub(by.unsigned_abs(), Ordering::Relaxed);
+        }
+    }
+}
+
 /// The title's write-combined heap as its allocator counts it: bytes
 /// handed out, the heap's size, and the largest allocation made so far.
 /// Zeros before the title made the heap.
@@ -434,7 +456,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}; host \
-         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above)",
+         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -471,6 +493,15 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         {
             let [made, loaded, ..] = crate::pipeline::host_counts();
             made + loaded
+        },
+        match [0, 1].map(|i| TITLE_PHYSICAL[i].load(Ordering::Relaxed)) {
+            [0, _] => String::new(),
+            [allocated, committed] => format!(
+                "; the title's physical pages: {} allocated, {} of them committed (charged to the PC's commit, \
+                 outside this process's private bytes)",
+                mb(allocated),
+                mb(committed)
+            ),
         }
     );
 }
