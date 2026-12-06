@@ -178,10 +178,6 @@ pub fn dxil_survey() -> bool {
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
 }
-/// [`larp_shader::hw_f16_rtz`], for the same line.
-pub fn hw_f16_rtz() -> bool {
-    larp_shader::hw_f16_rtz()
-}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()
