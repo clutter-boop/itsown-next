@@ -28,11 +28,48 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    embed_runner_revision();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
     replacements();
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let result = Command::new("git").args(args).output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(result.stdout).ok()?.trim().to_owned())
+}
+
+/// A launcher rebuild may reuse Cargo's previous outputs, even if this
+/// crate has no source changes. Track HEAD and the ref it names, not the
+/// entire Git directory. Git resolves both paths for linked worktrees.
+/// A packed ref has no loose file yet; watch its containing directory so
+/// a later commit that makes a loose ref also refreshes the revision.
+fn embed_runner_revision() {
+    let revision = git(&["rev-parse", "--verify", "HEAD"]);
+    if revision.is_some() {
+        let watch = |name: &str, watch_parent: bool| {
+            if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name])
+                && let Some(existing) = Path::new(&path).ancestors().find(|p| {
+                    (watch_parent || *p == Path::new(&path)) && p.exists()
+                })
+            {
+                println!("cargo:rerun-if-changed={}", existing.display());
+            }
+        };
+        watch("HEAD", false);
+        if let Some(branch) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
+            watch(&branch, true);
+            watch("packed-refs", false);
+        }
+    }
+    // Source archives can build without Git; never pass the title hash
+    // off as the runner revision in that case.
+    println!("cargo:rustc-env=LARP_RUNNER_REVISION={}", revision.as_deref().unwrap_or("unknown"));
 }
 
 /// A replacement's stage names and dxc's target profiles.
