@@ -31,6 +31,15 @@ struct Survey {
     names: HashMap<String, (u64, Vec<String>)>,
     /// Shaders that declare nothing but DXIL's operations.
     only_ops: u64,
+    /// GFX10 programs by stage and wave size (true: 64 lanes), and of the
+    /// wave-64 ones, those whose code reads other lanes as the console's
+    /// lanes (`larp_shader::emit::lane_reads`: a quad's pixels, implicit
+    /// derivatives in compute, `ds_bpermute_b32` in a wave of 64), with the
+    /// first few hashes: the host's waves are 32 lanes, so those are the
+    /// programs whose wave of 64 the translation must keep whole.
+    waves: HashMap<(&'static str, bool), u64>,
+    lane_bound: u64,
+    lane_bound_examples: Vec<String>,
     /// Shaders since the last line, and when it was written.
     since: u64,
     written: Option<Instant>,
@@ -62,6 +71,14 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
         return;
     }
     use larp_shader::{Container, DxilProgram, FourCC};
+    // The GFX10 programs' wave sizes; for one of 64 lanes, whether its code
+    // reads other lanes (a build of the program, only for those).
+    let waves: Vec<(&'static str, bool)> = Container::parse(bytes)
+        .ok()
+        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
+        .map(|programs| programs.iter().map(|p| (stage_name(p.stage), p.wave64)).collect())
+        .unwrap_or_default();
+    let lane_bound = waves.iter().any(|w| w.1) && larp_shader::emit::lane_reads(bytes).iter().any(|&n| n > 0);
     let read = (|| {
         let c = Container::parse(bytes).map_err(|e| format!("container: {e}"))?;
         let part = c.part(FourCC::DXIL).ok_or_else(|| "no DXIL part".to_owned())?;
@@ -74,6 +91,15 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
     s.shaders += 1;
     s.since += 1;
     *s.by_stage.entry(stage).or_default() += 1;
+    for w in waves {
+        *s.waves.entry(w).or_default() += 1;
+    }
+    if lane_bound {
+        s.lane_bound += 1;
+        if s.lane_bound_examples.len() < 8 {
+            s.lane_bound_examples.push(hash.to_owned());
+        }
+    }
     let (model, xdat, functions) = match read {
         Ok(r) => r,
         Err(why) => {
@@ -98,6 +124,18 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
     }
 }
 
+/// A GFX10 program's stage, in a word.
+fn stage_name(stage: larp_shader::HwStage) -> &'static str {
+    use larp_shader::HwStage;
+    match stage {
+        HwStage::Ps => "pixel",
+        HwStage::Vs => "vertex",
+        HwStage::Cs => "compute",
+        HwStage::Ms => "mesh",
+        _ => "other",
+    }
+}
+
 /// Writes the survey's line if shaders were read since the last one and a
 /// minute has passed (called with the frame line).
 pub(crate) fn report() {
@@ -117,6 +155,9 @@ pub(crate) fn report() {
     let stages = sorted(s.by_stage.iter().map(|(k, &n)| ((*k).to_owned(), n)).collect());
     let models = sorted(s.by_model.iter().map(|(&(a, b), &n)| (format!("{a}.{b}"), n)).collect());
     let unread = sorted(s.unread.iter().map(|(k, &n)| (k.clone(), n)).collect());
+    let waves = sorted(
+        s.waves.iter().map(|(&(stage, wide), &n)| (format!("{stage} wave{}", if wide { 64 } else { 32 }), n)).collect(),
+    );
     let mut ops: Vec<(String, u64)> = Vec::new();
     let mut other: Vec<(String, u64, String)> = Vec::new();
     for (name, (n, examples)) in &s.names {
@@ -130,11 +171,14 @@ pub(crate) fn report() {
     let other: Vec<String> = other.into_iter().map(|(k, n, e)| format!("{k} {n} (e.g. {e})")).collect();
     tracing::info!(
         "DXIL survey: {} shaders read ({stages}); shader models: {models}; with the console's XDAT table: {}; not \
-         read: {}; declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
+         read: {}; GFX10 programs by wave size: {waves}; wave-64 programs that read other lanes as the console's: {} \
+         (e.g. {}); declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
          DXIL's operations by class, by shaders: {}",
         s.shaders,
         s.xdat,
         if unread.is_empty() { "none".to_owned() } else { unread },
+        s.lane_bound,
+        s.lane_bound_examples.join(" "),
         s.only_ops,
         if other.is_empty() { "none".to_owned() } else { other.join("; ") },
         sorted(ops),
