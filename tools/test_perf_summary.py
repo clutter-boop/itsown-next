@@ -1,0 +1,80 @@
+"""Run with python3 -B -m unittest discover -s tools."""
+
+import unittest
+
+from perf_summary import MISSING, summarize
+
+
+class PerfSummaryTests(unittest.TestCase):
+    def test_present_windows_and_commit_limit_steps(self):
+        gap = (
+            "times between presents over 150 frames: shortest 0.7 ms, median 33.1, "
+            "95th percentile 34.0, 99th 40.0, longest {}; change from one to the next:"
+        )
+        report = " INFO larp_gpu::host: "
+        memory = (
+            "memory: this process: not known; the PC: 600 MB free of 32000 MB, "
+            "{} MB committed of a limit of {} MB; the card, for this process: 900 MB in use of a budget of 1000 MB"
+        )
+        rows = summarize([
+            "\x1b[2m2026-12-06T17:02:10.012345Z\x1b[0m" + report + gap.format("100.0"),
+            "2026-12-06T17:02:15.012345Z" + report + gap.format("1871.4"),
+            memory.format(39000, 40000),
+            memory.format(39500, 41000),
+            memory.format(40000, 41000),
+        ])
+        self.assertEqual(rows["Windows with gap >100 ms"], "1 of 2 (50.0%)")
+        self.assertTrue(rows["Worst present gaps"].startswith("1.87 s"))
+        self.assertTrue(rows["Average FPS"].startswith("30.00"))
+        self.assertIn("median 25.00", rows["1% low"])
+        self.assertEqual(rows["Pagefile growth (commit limit increases)"], "1: +1,000 MB")
+        self.assertIn("peak 900/1,000 MB (90.0%)", rows["Card memory / budget"])
+        self.assertEqual(rows["Slow calls ≥100 ms"], MISSING)
+
+    def test_current_telemetry(self):
+        rows = summarize([
+            "defaults: the submission thread on (LARP_SUBMIT_THREAD=0 turns it off), "
+            "the heap pass on it off (LARP_HEAP_PASS_SUBMIT=0)",
+            "submissions: a slow call: the title's present 100 ms: host calls 70 ms, release_held 30 ms; "
+            "the PC: 820 MB free, 42000 MB committed of a limit of 43000 MB; "
+            "2 more slow calls since the last line, the longest 130 ms",
+            "the card's time by what ran (LARP_CARD_TIMES), per frame over 20 frames: "
+            "graphics queue 17.00 ms in 2 kinds, compute queue 2.50 ms in 1 kinds, 0.0 marks not taken (list full); "
+            "the heaviest as ms a frame (stretches a frame, the longest stretch in ms): "
+            "between lists 4.000 (3.0, 25.000); between lists: a submission not yet sent 3.500 (2.0, 20.000); "
+            "dispatches: compute 01234567 (compute queue) 2.500 (1.0, 3.000); the draws of all pipelines",
+            "the card's time by what ran (LARP_CARD_TIMES), per frame over 10 frames: "
+            "graphics queue 20.00 ms in 2 kinds, compute queue 1.00 ms in 1 kinds, 0.0 marks not taken (list full); "
+            "the heaviest as ms a frame (stretches a frame, the longest stretch in ms): "
+            "between lists 1.000 (1.0, 2.000); the draws of all pipelines",
+            "the layer's memory on the host device, MB: on the card 939; staging for the fed graphics heap: "
+            "1 active, 2 idle, 3 high-water arenas, 4 current arena reuses since the start; "
+            "by pool: ordinary: 0 empty; render and depth targets: 1 partial; small: 0 full; since the last line:",
+            "fed graphics heap: wrote 23.65 MB directly per frame, queued 4.10 MB for copies per frame",
+            "DXIL survey: 67 shaders read (pixel 67); shader models: 6.0 67; with the console's XDAT table: 13; "
+            "not read: none; GFX10 programs by wave size: none",
+            "DXIL survey diagnostics: XDAT entries by kind: 0x01 2; unread program bitcode range: none; "
+            "first LLVM magic minus declared start: none; examples: none",
+            "pipeline memory: 2 graphics and mesh host pipelines and 3 compute host pipelines live",
+            "physical page work since the start: 6 first-view commit attempts (0 refused), 2.0 MB newly committed, "
+            "1.50 ms in Windows commit calls; the physical page table held 8 times for 1.80 ms (longest 1.50 ms)",
+            "placed texture sizes: ordinary allocation of 128 bytes queried as 256 bytes; "
+            "using the device query for all placements",
+            "placed texture sizes: small sample agreed at 1024 bytes",
+            "heap pass: on the submission thread (LARP_HEAP_PASS_SUBMIT=0 turns it off)",
+        ])
+        self.assertIn("at least 3 (1 detailed, 2 rate-limited); longest 130 ms", rows["Slow calls ≥100 ms"])
+        self.assertTrue(rows["Dominant slow-call buckets (logged only)"].startswith("host calls 70 ms"))
+        self.assertIn("min free RAM 820 MB", rows["PC commit at slow calls"])
+        self.assertEqual(rows["GPU queue time"], "graphics 18.00, compute 2.00 ms/frame")
+        self.assertIn("graphics 3.00 ms/frame, longest 25.0 ms", rows["GPU idle gaps between lists"])
+        self.assertIn("compute 01234567 (compute queue) 1.67 ms/frame", rows["Card times top work (logged lower bounds)"])
+        self.assertIn("LARP_HEAP_PASS_SUBMIT: off", rows["Defaults"])
+        self.assertIn("1 agreed, 1 disagreed; ordinary allocation", rows["Placed texture sizes"])
+        for label in ("DXIL survey", "DXIL survey diagnostics", "By pool", "Physical page work",
+                      "Pipeline memory", "Staging", "Heap pass", "Upload heap"):
+            self.assertNotEqual(rows[label], MISSING, label)
+
+
+if __name__ == "__main__":
+    unittest.main()
