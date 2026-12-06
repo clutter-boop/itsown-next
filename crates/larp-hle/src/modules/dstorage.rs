@@ -394,6 +394,8 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    /// Its lane's priority class (0 low, 1 normal, 2 high and real-time).
+    class: usize,
     seq: u64,
     request: Request,
     /// Its destination ([`Command::Read`]), taken when it has run.
@@ -430,7 +432,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `LARP_DSTORAGE_WORKERS` sets how many; one per logical processor
+        // by default.
+        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -474,12 +482,15 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
+    // The host priority this thread runs at now ([`run_at`]).
+    let mut at = THREAD_PRIORITY_NORMAL;
     loop {
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        run_at(&mut at, job.class);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
@@ -498,6 +509,51 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+    }
+}
+
+/// The host's thread priorities (`THREAD_PRIORITY_NORMAL`,
+/// `THREAD_PRIORITY_BELOW_NORMAL`).
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+/// Sets the worker's host priority for a request of priority class
+/// `class` (as `Job::class`), if it is not `at` already.
+///
+/// The console decodes in hardware: the work here (reading, inflating,
+/// unpacking BCPack, detiling what lands in a mip handle's buffer) is
+/// processor time the console's title never pays, on as many workers as
+/// the host has processors, at the priority of the title's own threads.
+/// On an eight-core host that is sixteen threads of decoding beside the
+/// title's frame threads whenever the city streams. So a request of the
+/// low or normal class runs below the title's threads: it takes the
+/// processors they leave, and all of them when they leave all (a loading
+/// screen), and the host's scheduler gives a thread that waits long a
+/// boost of its own. A request of a high or real-time queue runs at the
+/// title's priority, as every request did.
+/// `LARP_DSTORAGE_PRIORITY=normal` runs every request at the title's
+/// priority, as before.
+fn run_at(at: &mut i32, class: usize) {
+    static ALL_NORMAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all_normal = *ALL_NORMAL.get_or_init(|| {
+        let normal = std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"));
+        if !normal {
+            tracing::info!(
+                "dstorage: low and normal priority requests decode below the title's threads (LARP_DSTORAGE_PRIORITY=normal: as the title's)"
+            );
+        }
+        normal
+    });
+    let want = if all_normal || class >= 2 { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    if want != *at {
+        // SAFETY: a plain call on this thread's own handle.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                want,
+            )
+        };
+        *at = want;
     }
 }
 
@@ -529,6 +585,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,
