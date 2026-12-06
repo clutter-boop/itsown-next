@@ -1090,8 +1090,8 @@ impl std::ops::Deref for Source {
     }
 }
 
-/// [`Scratch`]'s buffers: what a source is read into, and what zlib
-/// inflates it into before BCPack.
+/// [`Scratch`]'s buffers: what a source or a stored record is read into,
+/// and what zlib inflates a source into before BCPack.
 const READ: usize = 0;
 const INFLATED: usize = 1;
 
