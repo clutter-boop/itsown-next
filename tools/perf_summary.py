@@ -100,7 +100,9 @@ def summarize(lines):
                     if part := re.fullmatch(r"(.+) (\d+) ms", bucket):
                         slow_buckets[part[1]] += int(part[2])
                 if reading := COMMIT.search(pc):
-                    slow_commit.append(tuple(map(int, reading.groups())))
+                    sample = tuple(map(int, reading.groups()))
+                    slow_commit.append(sample)
+                    commit.append((timestamp, sample))
                 if free := re.match(r"(\d+) MB free", pc):
                     slow_free.append(int(free[1]))
         elif match := CARD_TIMES.match(msg):
@@ -131,7 +133,7 @@ def summarize(lines):
             features["Heap pass"] = "on the submission thread"
 
         if msg.startswith("memory: this process:") and (match := COMMIT.search(msg)):
-            commit.append(tuple(map(int, match.groups())))
+            commit.append((timestamp, tuple(map(int, match.groups()))))
         if match := CARD_MEMORY.search(msg):
             card.append(tuple(map(int, match.groups())))
         for label, pattern in FEATURES.items():
@@ -177,8 +179,11 @@ def summarize(lines):
     rows["PC commit at slow calls"] = memory_summary(slow_commit)
     if slow_free:
         rows["PC commit at slow calls"] += f"; min free RAM {min(slow_free):,} MB"
-    rows["System commit / limit"] = memory_summary(commit)
-    growths = [b - a for (_, a), (_, b) in zip(commit, commit[1:]) if b > a]
+    if all(timestamp is not None for timestamp, _ in commit):
+        commit.sort(key=lambda observation: observation[0])
+    commit_samples = [sample for _, sample in commit]
+    rows["System commit / limit"] = memory_summary(commit_samples)
+    growths = [b - a for (_, a), (_, b) in zip(commit_samples, commit_samples[1:]) if b > a]
     rows["Pagefile growth (commit limit increases)"] = MISSING
     if len(commit) > 1:
         sizes = ", ".join(f"+{mb:,}" for mb in growths)

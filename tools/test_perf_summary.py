@@ -88,6 +88,17 @@ class PerfSummaryTests(unittest.TestCase):
         rows = summarize(["DXIL survey: " + report + "; GFX10 programs by wave size: "])
         self.assertEqual(rows["DXIL survey"], report)
 
+    def test_commit_growth_includes_later_slow_call_snapshot(self):
+        rows = summarize([
+            "2026-12-06T17:02:20.000000Z INFO larp_gpu::submitzones: submissions: a slow call: "
+            "host calls 100 ms: host calls 100 ms; the PC: 800 MB free, 42000 MB committed of a limit of 43000 MB; "
+            "0 more slow calls since the last line, the longest 0 ms",
+            "2026-12-06T17:02:10.000000Z INFO larp_gpu::host: memory: this process: not known; the PC: "
+            "700 MB free of 32000 MB, 40500 MB committed of a limit of 41000 MB; the card, for this process: not known",
+        ])
+        self.assertEqual(rows["Pagefile growth (commit limit increases)"], "1: +2,000 MB")
+        self.assertIn("peak 42,000/43,000 MB", rows["System commit / limit"])
+
 
 if __name__ == "__main__":
     unittest.main()
