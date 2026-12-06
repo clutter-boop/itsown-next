@@ -99,6 +99,17 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertEqual(rows["Pagefile growth (commit limit increases)"], "1: +2,000 MB")
         self.assertIn("peak 42,000/43,000 MB", rows["System commit / limit"])
 
+    def test_card_memory_peak_includes_swap_chain_samples(self):
+        rows = summarize([
+            "memory: this process: not known; the PC: not known; the card, for this process: "
+            "900 MB in use of a budget of 1000 MB",
+            "2026-12-06T17:02:10.000000Z DEBUG larp_gpu::host: video memory as the system counts it, "
+            "right after the swap chain is made: the card's own: budget 1100 MB, in use 1000 MB, 800 MB could still be "
+            "reserved, 0 MB reserved; the PC's shared with the card: budget 2000 MB, in use 1900 MB, "
+            "500 MB could still be reserved, 0 MB reserved",
+        ])
+        self.assertIn("peak 1,000/1,100 MB", rows["Card memory / budget"])
+
 
 if __name__ == "__main__":
     unittest.main()

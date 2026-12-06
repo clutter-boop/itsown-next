@@ -29,6 +29,7 @@ CARD_MEMORY = re.compile(
     r"(?:the card, for this process: |the card's own memory in use )(\d+)"
     r"(?: MB)? (?:in use )?of a budget of (\d+)"
 )
+CARD_MEMORY_DEBUG = re.compile(r"^video memory as the system counts it, .+?: the card's own: budget (\d+) MB, in use (\d+) MB,")
 SLOW = re.compile(
     r"submissions: a slow call: (.+?) (\d+) ms: (.*?); the PC: (.*?); "
     r"(\d+) more slow calls since the last line, the longest (\d+) ms"
@@ -136,6 +137,9 @@ def summarize(lines):
             commit.append((timestamp, tuple(map(int, match.groups()))))
         if match := CARD_MEMORY.search(msg):
             card.append(tuple(map(int, match.groups())))
+        elif match := CARD_MEMORY_DEBUG.match(msg):
+            budget, used = map(int, match.groups())
+            card.append((used, budget))
         for label, pattern in FEATURES.items():
             if match := re.search(pattern, msg):
                 features[label] = match[1]
