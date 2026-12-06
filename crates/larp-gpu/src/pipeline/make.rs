@@ -972,25 +972,33 @@ fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
             records.insert(key, entry);
         }
     }
-    let hashes = records.values().flat_map(|entry| entry.shaders.iter().map(|(_, hash)| hash.as_str())).collect();
-    let containers = super::created::containers_for(&hashes, &HOT_CLOSED);
+    let mut by_shader = HashMap::<&str, Vec<_>>::new();
+    for key in &hot.keys {
+        let Some(&entry) = records.get(&key.base) else { continue };
+        for (_, hash) in &entry.shaders {
+            by_shader.entry(hash.as_str()).or_default().push((entry, key.quad));
+        }
+    }
+    let hashes = by_shader.keys().copied().collect();
+    // Only the gate decision follows disk order. A usable entry makes the
+    // cap enforceable immediately; actual jobs still follow first-use order.
+    let containers = super::created::containers_for(&hashes, &HOT_CLOSED, |hash, stored| {
+        if hot_replayable().is_none()
+            && by_shader[hash].iter().any(|&(entry, quad)| replay_inputs(entry, quad, stored).is_some())
+        {
+            HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
+            decide_replay(true);
+        }
+    });
+    if hot_replayable() != Some(true) {
+        return false;
+    }
     for key in &hot.keys {
         if HOT_CLOSED.load(Ordering::Relaxed) {
             break;
         }
         let Some(entry) = records.get(&key.base) else { continue };
-        let shaders: Option<Vec<Arc<Shader>>> = entry.shaders.iter().map(|(stage, hash)| {
-            containers.get(hash).map(|container| super::shader(stage, container))
-        }).collect();
-        let Some(shaders) = shaders else { continue };
-        let graphics = entry.graphics();
-        if shaders.is_empty() || super::skipped_shader(&shaders).is_some() || (key.quad && graphics.is_none()) {
-            continue;
-        }
-        if hot_replayable().is_none() {
-            HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
-            decide_replay(true);
-        }
+        let Some((shaders, graphics)) = replay_inputs(entry, key.quad, &containers) else { continue };
         let base = shared(Pending::new(shaders, graphics));
         if key.quad {
             queue(&shared(Pending::quad_of(&base)));
@@ -998,7 +1006,23 @@ fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
             queue(&base);
         }
     }
-    hot_replayable() == Some(true)
+    true
+}
+
+fn replay_inputs(
+    entry: &super::created::Listed,
+    quad: bool,
+    containers: &HashMap<String, Vec<u8>>,
+) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    if entry.shaders.is_empty() || !entry.shaders.iter().all(|(_, hash)| containers.contains_key(hash)) {
+        return None;
+    }
+    let shaders: Vec<_> = entry.shaders.iter().map(|(stage, hash)| super::shader(stage, &containers[hash])).collect();
+    let graphics = entry.graphics();
+    if super::skipped_shader(&shaders).is_some() || (quad && graphics.is_none()) {
+        return None;
+    }
+    Some((shaders, graphics))
 }
 
 /// Whether [`listed`] has queued all it had.
