@@ -1561,7 +1561,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1575,7 +1575,11 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
+    }
+
+    pub(crate) fn mirror_pinned(&self, index: u32, handle: u64, pins: &mut super::ViewPins) -> Option<View> {
+        self.make_from(index, handle, By::Draw, false, Some(pins))
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1593,7 +1597,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, mut pins: Option<&mut super::ViewPins>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1640,7 +1644,11 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let mut look = |i, generation| match pins.as_deref_mut() {
+            Some(pins) => super::pinned_view_at(i, generation, pins),
+            None => view_at(i, generation),
+        };
+        let view = (tag == VIEW_TAG).then(|| look(i, generation)).flatten();
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -1659,7 +1667,7 @@ impl HostHeap {
                 {
                     let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
                     let was = made.get();
-                    let what = || match view_at(was as u32, (was >> 32) as u32) {
+                    let what = || match look(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                         // The title makes views of no resource (null views): nothing to describe.
                         Some(View::Shader(0, _)) | Some(View::Unordered(0, _, _)) => {
