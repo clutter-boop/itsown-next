@@ -3040,16 +3040,21 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let mut heaps = [None, None];
+            let mut count = 0;
+            for host in self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
+            {
+                heaps[count] = Some(host.heap.clone());
+                count += 1;
+            }
+            let heaps = &heaps[..count];
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
