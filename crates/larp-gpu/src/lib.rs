@@ -146,6 +146,12 @@ pub fn upload_heap() -> bool {
 pub fn heap_pass_submit() -> bool {
     draw::heap_pass_on_submit()
 }
+/// Whether placed textures reuse the size their allocation returned
+/// instead of asking the driver again (`texevents`; on by default), for
+/// the same line.
+pub fn placed_texture_size() -> bool {
+    texevents::placed_size_enabled()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
