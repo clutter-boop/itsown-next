@@ -128,8 +128,71 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
-pub use hostmem::{title_physical_pages, title_wc_heap};
+pub use hostmem::{title_physical_commit, title_physical_lock, title_physical_pages, title_wc_heap};
 pub use titleviews::title_memory_view;
+/// Whether the title's submissions are prepared and sent on the layer's
+/// submission thread (`submitter`; on by default), for the startup line
+/// of the defaults in effect.
+pub fn submission_thread() -> bool {
+    submitter::on()
+}
+/// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
+/// on by default on x86-64), for the same line.
+pub fn upload_heap() -> bool {
+    heapfeed::upload_requested()
+}
+/// Whether the heap pass runs on the submission thread (on by default,
+/// with it), for the same line.
+pub fn heap_pass_submit() -> bool {
+    draw::heap_pass_on_submit()
+}
+/// Whether placed textures reuse the size their allocation returned
+/// instead of asking the driver again (`texevents`; on by default), for
+/// the same line.
+pub fn placed_texture_size() -> bool {
+    texevents::placed_size_enabled()
+}
+/// Whether the current staging arena is used again from its start once
+/// the card has finished with it, before a new one is made (`staging`; on
+/// by default), for the same line.
+pub fn staging_reuse_current() -> bool {
+    staging::reuse_current()
+}
+/// Whether the driver's Reflex sleep before the game tick is given
+/// (`reflex`; on by default), for the same line.
+pub fn reflex_sleep() -> bool {
+    reflex::sleeps()
+}
+/// Whether a write-watch asking the kernel does not answer whole is asked
+/// again part by part (`watch`; on by default), for the same line.
+pub fn watch_split() -> bool {
+    watch::split_on()
+}
+/// Whether the DXIL declarations of the title's shaders are counted
+/// (`dxilsurvey`; on by default), for the same line.
+pub fn dxil_survey() -> bool {
+    dxilsurvey::on()
+}
+/// [`larp_shader::hw_f16_rtz`], for the same line.
+pub fn hw_f16_rtz() -> bool {
+    larp_shader::hw_f16_rtz()
+}
+/// [`larp_shader::skip_heap_shift`], for the same line.
+pub fn skip_heap_shift() -> bool {
+    larp_shader::skip_heap_shift()
+}
+/// [`larp_shader::fold_clamps`], for the same line.
+pub fn fold_clamps() -> bool {
+    larp_shader::fold_clamps()
+}
+/// [`larp_shader::vector_raw_loads`], for the same line.
+pub fn vector_raw_loads() -> bool {
+    larp_shader::vector_raw_loads()
+}
+/// [`larp_shader::shader_licm`], for the same line.
+pub fn shader_licm() -> bool {
+    larp_shader::shader_licm()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

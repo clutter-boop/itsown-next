@@ -1,6 +1,7 @@
-# Asynchronous submission (design, not built)
+# Asynchronous submission
 
-Status: design for review. Nothing here is implemented yet.
+Status: built (`crates/larp-gpu/src/submitter.rs`), on by default;
+`LARP_SUBMIT_THREAD=0` turns it off.
 
 ## The problem
 
@@ -94,7 +95,8 @@ How to measure before and after:
   number this change cuts.
 - The frame line's "ms preparing" stays (it is the same work); the
   "times between presents" median and 99th percentile are the result.
-- A switch, `LARP_SUBMIT_THREAD=0`, keeps today's path for A/B runs.
+- The thread is on by default; `LARP_SUBMIT_THREAD=0` keeps the old path
+  (submissions sent inside the title's call) for A/B runs.
 
 ## Risks
 
@@ -114,7 +116,8 @@ How to measure before and after:
 
 1. Measure: `LARP_CARD_TIMES=1` run for the baseline (the same run as the
    DXIL survey and the card-times tags).
-2. Build behind `LARP_SUBMIT_THREAD` (default off at first): the submission
+2. Build behind `LARP_SUBMIT_THREAD` (off by default at first): the submission
    queue, the title's call pushing onto it, signals and waits and releases
    through it, drains at present and before every settle.
-3. A/B runs in the city; then default on if it holds.
+3. Default on (`LARP_SUBMIT_THREAD=0` turns it off), so every run measures
+   it; the startup "defaults:" line says whether it ran.

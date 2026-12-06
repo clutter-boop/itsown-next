@@ -23,7 +23,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -563,6 +563,8 @@ pub struct Hub {
     /// The motor levels the title asked for last and the rumble thread has
     /// not set yet: [`RUMBLE_SET`], the low motor's level << 16, the high's.
     rumble: AtomicU64,
+    /// The handle to wake when the mailbox changes from empty to pending.
+    rumble_worker: OnceLock<std::thread::Thread>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -573,7 +575,7 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
-// change; what changes sits behind the mutex or is atomic.
+// change; what changes is synchronized.
 unsafe impl Send for Hub {}
 // SAFETY: as above.
 unsafe impl Sync for Hub {}
@@ -595,6 +597,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: AtomicU64::new(0),
+            rumble_worker: OnceLock::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -628,26 +631,58 @@ impl Hub {
                 hub.poll();
             }
         });
-        std::thread::spawn(move || {
+        let park_idle = park_idle_rumble();
+        let worker = std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
-            loop {
-                std::thread::sleep(POLL);
-                hub.rumble();
+            if park_idle {
+                loop {
+                    if hub.rumble() {
+                        std::thread::sleep(POLL);
+                    } else {
+                        std::thread::park();
+                    }
+                }
+            } else {
+                loop {
+                    std::thread::sleep(POLL);
+                    hub.rumble();
+                }
             }
         });
+        if park_idle {
+            let _ = hub.rumble_worker.set(worker.thread().clone());
+        }
         hub
+    }
+
+    /// Keeps just the newest levels. A request arriving between the
+    /// worker seeing an empty mailbox and parking leaves it a wake token.
+    /// While the mailbox is pending there is already a wake or the worker
+    /// is between sends; neither needs another wake for changed levels.
+    fn queue_rumble(&self, wanted: u64) {
+        if let Some(worker) = self.rumble_worker.get() {
+            if self.rumble.swap(wanted, Ordering::Relaxed) == 0 {
+                worker.unpark();
+            }
+        } else {
+            self.rumble.store(wanted, Ordering::Relaxed);
+        }
     }
 
     /// Sets on the host the newest motor levels the title asked for since
     /// the last time, on every host pad: they are all the one pad's.
-    fn rumble(&self) {
+    /// Returns whether there was a request so calls to the host can keep
+    /// their spacing without waking the worker while the mailbox is empty.
+    fn rumble(&self) -> bool {
         let wanted = self.rumble.swap(0, Ordering::Relaxed);
-        if wanted & RUMBLE_SET != 0 {
-            let mut rumbler = lock(&self.rumbler);
-            for slot in 0..PADS {
-                rumbler(slot, (wanted >> 16) as u16, wanted as u16);
-            }
+        if wanted & RUMBLE_SET == 0 {
+            return false;
         }
+        let mut rumbler = lock(&self.rumbler);
+        for slot in 0..PADS {
+            rumbler(slot, (wanted >> 16) as u16, wanted as u16);
+        }
+        true
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -782,6 +817,18 @@ impl State {
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
+pub fn park_idle_rumble() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_GAMEINPUT_IDLE_RUMBLE").is_none_or(|value| value != "0");
+        tracing::info!(
+            "gameinput: parking the idle rumble worker {} (LARP_GAMEINPUT_IDLE_RUMBLE=0 turns it off)",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
+}
+
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
@@ -1221,7 +1268,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble.store(wanted, Ordering::Relaxed);
+    device.hub().queue_rumble(wanted);
     stats::rumble(asked.elapsed());
 }
 

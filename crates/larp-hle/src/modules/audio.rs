@@ -856,6 +856,18 @@ fn decoder_priority() {
     }
 }
 
+pub fn park_idle_decoder() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_XMA_IDLE_DECODER").is_none_or(|value| value != "0");
+        tracing::info!(
+            "XMA decoder: parking when no voice is enabled {} (LARP_XMA_IDLE_DECODER=0 turns it off)",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -866,17 +878,25 @@ fn wake_decoder() {
                 .name("larp XMA decoder".into())
                 .spawn(|| {
                     decoder_priority();
+                    let park_idle = park_idle_decoder();
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
                     let mut busy = Vec::new();
                     loop {
-                        let _active = xma().pump(&mut busy);
+                        let active = xma().pump(&mut busy);
+                        if park_idle && active == 0 {
+                            // An enable installs the voice before unparking
+                            // this thread. A wake racing the scan or the
+                            // park leaves a token; the next pass sees it.
+                            std::thread::park();
+                            continue;
+                        }
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                         #[cfg(feature = "diagnostics")]
-                        if _active > 0 {
+                        if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }

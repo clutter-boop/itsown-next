@@ -261,6 +261,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        } else if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+            self.drop_unused_functions();
         }
     }
 
@@ -755,6 +757,85 @@ impl Module {
                     }
                     _ => None,
                 }
+            }
+            Op::Call(func, ref args)
+                if super::super::fold_clamps()
+                    && self.funcs[func as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3 =>
+            {
+                let (op_v, a, b) = (args[0], args[1], args[2]);
+                let opcode = self.int_k(op_v).map(|k| k.1)?;
+                if !matches!(opcode, 39 | 40) {
+                    return None;
+                }
+                let is_min = opcode == 40;
+                if a == b {
+                    return Some(a);
+                }
+                let bits = self.int_bits(ty)?;
+                let all = mask(bits);
+                let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    let r = if is_min { x.min(y) } else { x.max(y) };
+                    return Some(self.k(ty, bits, r));
+                }
+                if is_min {
+                    if ka == Some(0) {
+                        return Some(a);
+                    }
+                    if kb == Some(0) {
+                        return Some(b);
+                    }
+                    if ka == Some(all) {
+                        return Some(b);
+                    }
+                    if kb == Some(all) {
+                        return Some(a);
+                    }
+                } else {
+                    if ka == Some(0) {
+                        return Some(b);
+                    }
+                    if kb == Some(0) {
+                        return Some(a);
+                    }
+                    if ka == Some(all) {
+                        return Some(a);
+                    }
+                    if kb == Some(all) {
+                        return Some(b);
+                    }
+                }
+                // Nested same-opcode clamp with constants:
+                // UMin(UMin(x, k1), k2) -> UMin(x, k1) when k1 <= k2, else UMin(x, k2).
+                let (inner_v, outer_k, outer_v) = match (ka, kb) {
+                    (None, Some(k2)) => (a, k2, b),
+                    (Some(k2), None) => (b, k2, a),
+                    _ => return None,
+                };
+                let V::Inst(inner_i) = inner_v else {
+                    return None;
+                };
+                let (inner_x, inner_k) = match &self.insts[inner_i as usize].op {
+                    Op::Call(f2, a2)
+                        if self.funcs[*f2 as usize].name == "dx.op.binary.i32"
+                            && a2.len() == 3
+                            && self.int_k(a2[0]).map(|k| k.1) == Some(opcode) =>
+                    {
+                        match (self.int_k(a2[1]).map(|k| k.1), self.int_k(a2[2]).map(|k| k.1)) {
+                            (None, Some(k1)) => (a2[1], k1),
+                            (Some(k1), None) => (a2[2], k1),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                if (is_min && inner_k <= outer_k) || (!is_min && inner_k >= outer_k) {
+                    return Some(inner_v);
+                }
+                self.insts[i as usize].op = Op::Call(func, vec![op_v, inner_x, outer_v]);
+                *changed = true;
+                None
             }
             _ => None,
         }
@@ -1464,5 +1545,89 @@ mod licm_tests {
 
         assert_eq!(m.blocks[pre].body.len(), before_pre);
         assert_eq!(m.blocks[body].body.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod clamp_fold_tests {
+    use super::*;
+
+    #[test]
+    fn folds_constant_and_nested_umin_umax() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let ft_bin = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i32t]);
+        let f_bin = m.function("dx.op.binary.i32", ft_bin, Some(Attr::ReadNone), false);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_sink = m.function("dx.op.rawBufferStore.i32", ft_sink, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_umin = m.i32(40);
+        let op_umax = m.i32(39);
+        let op_tid = m.i32(93);
+        let zero = m.i32(0);
+        let c16 = m.i32(16);
+        let c100 = m.i32(100);
+        let c200 = m.i32(200);
+        let cmax = m.i32(u32::MAX);
+
+        let x = m.call(b, f_in, vec![op_tid, zero]);
+        // Constant-constant UMin(16, 200) -> 16
+        let k_folded = m.call(b, f_bin, vec![op_umin, c16, c200]);
+        // Nested UMin(UMin(x, 100), 200) -> UMin(x, 100)
+        let inner1 = m.call(b, f_bin, vec![op_umin, x, c100]);
+        let outer1 = m.call(b, f_bin, vec![op_umin, inner1, c200]);
+        // Nested UMin(UMin(x, 200), 100) -> single UMin(x, 100)
+        let inner2 = m.call(b, f_bin, vec![op_umin, x, c200]);
+        let outer2 = m.call(b, f_bin, vec![op_umin, inner2, c100]);
+        // Identities: UMax(x, 0) -> x, UMin(x, u32::MAX) -> x
+        let id1 = m.call(b, f_bin, vec![op_umax, x, zero]);
+        let id2 = m.call(b, f_bin, vec![op_umin, x, cmax]);
+
+        for v in [k_folded, outer1, outer2, id1, id2] {
+            m.call(b, f_sink, vec![v]);
+        }
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | REUSE);
+
+        // Only one dx.op.binary.i32 call should survive: UMin(x, 100) (shared by outer1 & outer2 via REUSE).
+        let binary_calls: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    m.insts[i as usize].op,
+                    Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.binary.i32"
+                )
+            })
+            .collect();
+        assert_eq!(binary_calls.len(), 1);
+    }
+
+    #[test]
+    fn fold_without_dead_drops_unused_binary_decl() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let ft_bin = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i32t]);
+        let f_bin = m.function("dx.op.binary.i32", ft_bin, Some(Attr::ReadNone), false);
+        let f_sink = m.function("dx.op.rawBufferStore.i32", ft_sink, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_umin = m.i32(40);
+        let c16 = m.i32(16);
+        let c200 = m.i32(200);
+        let k_folded = m.call(b, f_bin, vec![op_umin, c16, c200]);
+        m.call(b, f_sink, vec![k_folded]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD);
+
+        assert!(!m.funcs.iter().any(|f| f.name == "dx.op.binary.i32"));
     }
 }

@@ -418,8 +418,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// The bytes of the blobs pipelines were created with, by kind: what a
-    /// pipeline kept alive holds on the host's side is about its blob.
+    /// The bytes of the blobs pipelines were created with, by kind. This
+    /// does not say how much memory the host keeps for those pipelines.
     blob_bytes: [AtomicU64; 3],
 }
 
@@ -477,6 +477,7 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    crate::hostmem::pipeline(&pso, KINDS[kind] == "compute");
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -521,6 +522,7 @@ pub(crate) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    crate::hostmem::pipeline(&pso, KINDS[kind] == "compute");
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
