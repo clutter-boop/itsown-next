@@ -93,6 +93,7 @@ pub fn sources() -> &'static [&'static str] {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_FOLD_CLAMPS",
+    "LARP_HW_F16_RTZ",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",

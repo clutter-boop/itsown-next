@@ -466,6 +466,13 @@ pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
 
+/// Whether zlib requests are kept in the decoded-result store too (on by
+/// default; `LARP_DSTORAGE_CACHE_ZLIB=0` turns it off), for the startup
+/// line of the defaults in effect.
+pub fn zlib_kept() -> bool {
+    store::zlib_on()
+}
+
 /// Requests waiting for a worker and running, over every queue.
 #[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
@@ -606,7 +613,9 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
+    /// Submit, or because the queue fills). Keeps the command vector's
+    /// storage for the next batch, so the title need not allocate it again
+    /// while holding the scheduler lock.
     fn submit(&mut self, id: u64) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
@@ -627,7 +636,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -944,6 +953,21 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Raw requests to the mip layer's own heap buffers can read straight
+/// into them. The request keeps that allocation alive through completion,
+/// and it never has the title memory's write guards.
+fn direct_mip_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_DIRECT_MIP_READ").is_none_or(|value| value != "0");
+        tracing::info!(
+            "dstorage: direct reads into mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0 turns them off)",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -984,7 +1008,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        let bounce = options & MEMORY_SOURCE == 0
+            && !(matches!(into, Some(Destination::Buffer(_))) && direct_mip_read());
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
@@ -1088,8 +1113,8 @@ impl std::ops::Deref for Source {
     }
 }
 
-/// [`Scratch`]'s buffers: what a source is read into, and what zlib
-/// inflates it into before BCPack.
+/// [`Scratch`]'s buffers: what a source or a stored record is read into,
+/// and what zlib inflates a source into before BCPack.
 const READ: usize = 0;
 const INFLATED: usize = 1;
 

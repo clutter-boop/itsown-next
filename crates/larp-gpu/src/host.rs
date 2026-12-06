@@ -5174,7 +5174,15 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    // Not `settle_now`: this runs inside a pass of `crate::queue::release_held`,
+    // with its lock held, and the submission thread may be at a queue's
+    // signal that takes that lock (`crate::fence::signal`, when what it was
+    // behind has landed): a drain here would wait for it while it waits
+    // for us. What was handed and not yet sent is left out; a wait only it
+    // meets stays held, and is looked at again once it lands (the helper
+    // after a landing, the value watcher). The present drains before its
+    // passes, outside the lock.
+    settle_sent(WHY_VALUE);
     wait.met().then_some([0; 2])
 }
 
@@ -5186,6 +5194,15 @@ pub(crate) fn settle_now(why: usize) {
     }
     // What the submission thread was handed is in the air too.
     crate::submitter::drain();
+    settle_sent(why);
+}
+
+/// [`settle_now`] without waiting for the submission thread: the flights
+/// already sent, not what it still holds.
+fn settle_sent(why: usize) {
+    if !late() {
+        return;
+    }
     let Some(host) = host() else {
         return;
     };
@@ -8785,19 +8802,22 @@ impl Host {
             // [`refresh_late`]): whether the title wrote them under the
             // flights' writes is told by this asking.
             PLANNED.with(|p| {
-                for planned in p.borrow().values() {
-                    let pieces: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = match planned {
-                        Planned::Copy(source, _, src, len, _) => vec![(source, *src, *src + *len)],
-                        Planned::Refresh(pieces) => pieces.iter().map(|(w, a, b)| (w, *a, *b)).collect(),
-                        Planned::Fill(shadow, _, _, _, _, from, to) => vec![(shadow, *from, *to)],
-                        Planned::Wait(..) => Vec::new(),
-                    };
-                    for (shadow, a, b) in pieces {
-                        if shadow.unwatched() {
-                            continue;
-                        }
+                let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a, b| {
+                    if !shadow.unwatched() {
                         let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
                         *span = (span.0.min(a), span.1.max(b));
+                    }
+                };
+                for planned in p.borrow().values() {
+                    match planned {
+                        Planned::Copy(source, _, src, len, _) => add(source, *src, *src + *len),
+                        Planned::Refresh(pieces) => {
+                            for (shadow, a, b) in pieces {
+                                add(shadow, *a, *b);
+                            }
+                        }
+                        Planned::Fill(shadow, _, _, _, _, from, to) => add(shadow, *from, *to),
+                        Planned::Wait(..) => {}
                     }
                 }
             });
@@ -8836,18 +8856,29 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        crate::submitzones::to(crate::submitzones::Place::Steps);
+        // Rechecking can turn fills into waits. Group the final waits once,
+        // with no allocation when the plan asks for none.
+        let waits_by_run = PLANNED.with(|p| {
+            let mut waits = Vec::new();
+            for plan in p.borrow().values() {
+                if let &Planned::Wait(l, a, b) = plan {
+                    if waits.is_empty() {
+                        waits.resize_with(runs.len(), Vec::new);
+                    }
+                    waits[l].push((a, b));
+                }
+            }
+            waits
+        });
         for (i, list) in runs.iter().enumerate() {
-            crate::submitzones::to(crate::submitzones::Place::Steps);
+            if i != 0 {
+                crate::submitzones::to(crate::submitzones::Place::Steps);
+            }
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                p.borrow().values().filter_map(|v| match v {
-                    &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                    _ => None,
-                }).collect()
-            });
-            if !waits.is_empty() {
+            if let Some(waits) = waits_by_run.get(i).filter(|waits| !waits.is_empty()) {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
                     let waiting = std::time::Instant::now();
@@ -9028,29 +9059,25 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
+            let mut backs = Vec::new();
+            for list in runs {
+                backs.extend(
+                    list.deferred()
                         .backs
                         .iter()
                         .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
                         .map(|&(_, at, [row, rows, pitch])| {
                             let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                             (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+                        }),
+                );
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (list, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(list.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -11344,7 +11371,8 @@ impl Batch {
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
-        if ahead {
+        // Diagnostics still count the ranges filtered out as known views.
+        if ahead && (cfg!(feature = "diagnostics") || !crate::watch::asking_kept()) {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes

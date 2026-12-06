@@ -207,6 +207,20 @@ pub(crate) fn skip_heap_shift() -> bool {
     })
 }
 
+/// Whether `f16_bits(..., rtz=true)` emits hardware `dx.op.legacyF32ToF16`
+/// instead of software bit-twiddling (`LARP_HW_F16_RTZ`, on by default;
+/// `0` restores software RTZ conversion).
+pub(crate) fn hw_f16_rtz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HW_F16_RTZ")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// Whether `bitcode::opt` folds constant and nested `dx.op.binary.i32`
 /// `UMin`/`UMax` clamps (`LARP_FOLD_CLAMPS`, on by default; `0` disables).
 pub(crate) fn fold_clamps() -> bool {
