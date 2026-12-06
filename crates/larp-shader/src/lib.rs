@@ -93,12 +93,48 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
+/// Whether f32-to-f16 narrowing toward zero uses the hardware conversion
+/// (`LARP_HW_F16_RTZ`; on by default), for the startup line of defaults.
+pub fn hw_f16_rtz() -> bool {
+    emit::hw_f16_rtz()
+}
+
+/// Whether the upload-heap slot shift load is skipped where the heap's
+/// bytes say it can be (`LARP_SKIP_HEAP_SHIFT`; on by default), for the
+/// same line.
+pub fn skip_heap_shift() -> bool {
+    emit::skip_heap_shift()
+}
+
+/// Whether constant and nested `UMin`/`UMax` clamps are folded in
+/// `bitcode::opt` (`LARP_FOLD_CLAMPS`; on by default), for the same line.
+pub fn fold_clamps() -> bool {
+    emit::fold_clamps()
+}
+
+/// Whether contiguous multi-dword raw buffer and table-constant loads are
+/// vectorized into 4-dword loads (`LARP_VECTOR_RAW_LOADS`; on by default),
+/// for the same line.
+pub fn vector_raw_loads() -> bool {
+    emit::vector_raw_loads()
+}
+
+/// Whether loop-invariant pure and fixed-read ops are hoisted in
+/// `bitcode::opt` (`LARP_SHADER_LICM`; on by default), for the same line.
+pub fn shader_licm() -> bool {
+    emit::shader_licm()
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_FOLD_CLAMPS",
+    "LARP_HW_F16_RTZ",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_SHADER_LICM",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_SKIP_HEAP_SHIFT",
+    "LARP_VECTOR_RAW_LOADS",
 ];

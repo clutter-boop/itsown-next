@@ -109,6 +109,19 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: immediate dominator (`usize::MAX` if unreached).
+    idom: Vec<usize>,
+}
+
+fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    while b != a {
+        let p = idom[b];
+        if p == usize::MAX || p == b {
+            return false;
+        }
+        b = p;
+    }
+    true
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -238,6 +251,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & (REUSE | FIXED) != 0 && super::super::shader_licm() {
+                    changed |= self.licm(passes);
+                }
                 if !changed {
                     break;
                 }
@@ -245,6 +261,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        } else if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+            self.drop_unused_functions();
         }
     }
 
@@ -348,7 +366,133 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
+    }
+
+    /// Hoists loop-invariant pure and fixed-read instructions from natural
+    /// loops into their dedicated preheader (`Term::Br(header)`).
+    fn licm(&mut self, passes: u32) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let effects = self.effects();
+        let every_fixed = passes & FIXED != 0 && !self.stores_to_buffers();
+        let allow_fixed = passes & FIXED != 0;
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+
+        let mut any_changed = false;
+        // Walk headers in reverse RPO so inner loops hoist before outer loops.
+        for &h in tree.order.iter().rev() {
+            let back_edges: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| dominates(&tree.idom, h, p))
+                .collect();
+            if back_edges.is_empty() {
+                continue;
+            }
+
+            // Collect natural loop blocks via reverse DFS from back-edge sources.
+            let mut in_loop = vec![false; n];
+            in_loop[h] = true;
+            let mut stack = Vec::new();
+            for p in back_edges {
+                if !in_loop[p] {
+                    in_loop[p] = true;
+                    stack.push(p);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &p in &tree.preds[cur] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+
+            // Require a single dedicated preheader that unconditionally jumps to `h`.
+            let mut outside = tree.preds[h].iter().copied().filter(|&p| !in_loop[p]);
+            let Some(pre) = outside.next() else {
+                continue;
+            };
+            if outside.next().is_some() || !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
+                continue;
+            }
+
+            let loop_blocks: Vec<usize> = tree
+                .order
+                .iter()
+                .copied()
+                .filter(|&b| in_loop[b])
+                .collect();
+
+            loop {
+                let mut moved = false;
+                for &b in &loop_blocks {
+                    // Only the loop header `h` is guaranteed to execute on entry
+                    // from `pre` (before any loop-exit or descriptor-kind guard).
+                    let guaranteed = b == h;
+                    let mut keep = Vec::with_capacity(self.blocks[b].body.len());
+                    let body = std::mem::take(&mut self.blocks[b].body);
+                    for i in body {
+                        let hoistable = match self.class(&effects, i) {
+                            Effect::Pure => {
+                                let needs_guard = match self.insts[i as usize].op {
+                                    Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _) => true,
+                                    Op::Call(f, _) => {
+                                        let name = &self.funcs[f as usize].name;
+                                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                                        self.funcs[f as usize].attr == Some(Attr::ReadOnly)
+                                            || name.starts_with("createHandle")
+                                            || name.starts_with("annotateHandle")
+                                    }
+                                    _ => false,
+                                };
+                                !needs_guard || guaranteed
+                            }
+                            Effect::Reads if allow_fixed && guaranteed => {
+                                self.fixed_read(i, every_fixed)
+                            }
+                            _ => false,
+                        };
+                        let mut invariant = hoistable;
+                        if invariant {
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(op_i) = v {
+                                    let db = def_block[op_i as usize];
+                                    if db == usize::MAX || in_loop[db] {
+                                        invariant = false;
+                                    }
+                                }
+                            });
+                        }
+                        if invariant {
+                            self.blocks[pre].body.push(i);
+                            def_block[i as usize] = pre;
+                            moved = true;
+                            any_changed = true;
+                        } else {
+                            keep.push(i);
+                        }
+                    }
+                    self.blocks[b].body = keep;
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        any_changed
     }
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
@@ -613,6 +757,85 @@ impl Module {
                     }
                     _ => None,
                 }
+            }
+            Op::Call(func, ref args)
+                if super::super::fold_clamps()
+                    && self.funcs[func as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3 =>
+            {
+                let (op_v, a, b) = (args[0], args[1], args[2]);
+                let opcode = self.int_k(op_v).map(|k| k.1)?;
+                if !matches!(opcode, 39 | 40) {
+                    return None;
+                }
+                let is_min = opcode == 40;
+                if a == b {
+                    return Some(a);
+                }
+                let bits = self.int_bits(ty)?;
+                let all = mask(bits);
+                let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
+                if let (Some(x), Some(y)) = (ka, kb) {
+                    let r = if is_min { x.min(y) } else { x.max(y) };
+                    return Some(self.k(ty, bits, r));
+                }
+                if is_min {
+                    if ka == Some(0) {
+                        return Some(a);
+                    }
+                    if kb == Some(0) {
+                        return Some(b);
+                    }
+                    if ka == Some(all) {
+                        return Some(b);
+                    }
+                    if kb == Some(all) {
+                        return Some(a);
+                    }
+                } else {
+                    if ka == Some(0) {
+                        return Some(b);
+                    }
+                    if kb == Some(0) {
+                        return Some(a);
+                    }
+                    if ka == Some(all) {
+                        return Some(a);
+                    }
+                    if kb == Some(all) {
+                        return Some(b);
+                    }
+                }
+                // Nested same-opcode clamp with constants:
+                // UMin(UMin(x, k1), k2) -> UMin(x, k1) when k1 <= k2, else UMin(x, k2).
+                let (inner_v, outer_k, outer_v) = match (ka, kb) {
+                    (None, Some(k2)) => (a, k2, b),
+                    (Some(k2), None) => (b, k2, a),
+                    _ => return None,
+                };
+                let V::Inst(inner_i) = inner_v else {
+                    return None;
+                };
+                let (inner_x, inner_k) = match &self.insts[inner_i as usize].op {
+                    Op::Call(f2, a2)
+                        if self.funcs[*f2 as usize].name == "dx.op.binary.i32"
+                            && a2.len() == 3
+                            && self.int_k(a2[0]).map(|k| k.1) == Some(opcode) =>
+                    {
+                        match (self.int_k(a2[1]).map(|k| k.1), self.int_k(a2[2]).map(|k| k.1)) {
+                            (None, Some(k1)) => (a2[1], k1),
+                            (Some(k1), None) => (a2[2], k1),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                if (is_min && inner_k <= outer_k) || (!is_min && inner_k >= outer_k) {
+                    return Some(inner_v);
+                }
+                self.insts[i as usize].op = Op::Call(func, vec![op_v, inner_x, outer_v]);
+                *changed = true;
+                None
             }
             _ => None,
         }
@@ -1191,5 +1414,220 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod licm_tests {
+    use super::*;
+
+    #[test]
+    fn hoists_invariant_pure_and_fixed_loads_out_of_loop() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let ft_load = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i1t]);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ft_heap, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ft_load, Some(Attr::ReadOnly), false);
+        let f_sink = m.function("dx.op.discard", ft_sink, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let header = m.new_block();
+        let exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let ten = m.i32(10);
+        let false_v = m.bool(false);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let op_load = m.i32(139);
+        let iu = m.undef(i32t);
+
+        let tid = m.call(pre, f_in, vec![op_tid, zero]);
+        m.terminate(pre, Term::Br(header));
+
+        let idx = m.phi(header, i32t);
+        // Loop-invariant chain inside header: pure arithmetic -> heap handle -> fixed read
+        let slot = m.bin(header, Bin::Add, tid, one);
+        let h = m.call(header, f_heap, vec![op_heap, slot, false_v, false_v]);
+        let _r = m.call(header, f_load, vec![op_load, h, zero, iu, mask1, align4]);
+        // Loop-variant induction variable
+        let next = m.bin(header, Bin::Add, idx, one);
+        let cond = m.cmp(header, pred::IULT, next, ten);
+        m.call(header, f_sink, vec![cond]);
+        m.set_phi(idx, vec![(zero, pre), (next, header)]);
+        m.terminate(header, Term::CondBr(cond, header, exit));
+        m.terminate(exit, Term::Ret);
+
+        let before_pre = m.blocks[pre].body.len();
+        m.optimise(REUSE | FIXED);
+
+        // `slot`, `h`, and `_r` (3 instructions) should have been hoisted into `pre`.
+        assert_eq!(m.blocks[pre].body.len(), before_pre + 3);
+        // `next`, `cond`, and `discard` remain in `header`.
+        assert_eq!(m.blocks[header].body.len(), 3);
+    }
+
+    #[test]
+    fn does_not_speculate_cbv_or_buffer_reads_from_non_header_loop_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let void = m.void();
+        let ptr_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let cb_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let ft_cbv = m.func_ty(cb_ret, vec![i32t, handle, i32t]);
+        let ft_load = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i1t]);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", ft_heap, Some(Attr::ReadNone), false);
+        let f_cbv = m.function("dx.op.cbufferLoadLegacy.f32", ft_cbv, Some(Attr::ReadOnly), false);
+        let f_load = m.function("dx.op.rawBufferLoad.f32", ft_load, Some(Attr::ReadOnly), false);
+        let f_sink = m.function("dx.op.discard", ft_sink, Some(Attr::NoUnwind), false);
+
+        let pre = m.new_block();
+        let header = m.new_block();
+        let body = m.new_block();
+        let exit = m.new_block();
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let false_v = m.bool(false);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let iu = m.undef(i32t);
+
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let op_cbv = m.i32(59);
+        let op_load = m.i32(139);
+
+        let n = m.call(pre, f_in, vec![op_tid, zero]);
+        let h = m.call(pre, f_heap, vec![op_heap, zero, false_v, false_v]);
+        m.terminate(pre, Term::Br(header));
+
+        // Header checks loop bound `idx < n` before entering `body`.
+        let idx = m.phi(header, i32t);
+        let cond = m.cmp(header, pred::IULT, idx, n);
+        m.terminate(header, Term::CondBr(cond, body, exit));
+
+        // `body` dominates the back edge but is skipped when `n == 0`:
+        // neither CBV nor rawBufferLoad may be hoisted into `pre`.
+        let _cb = m.call(body, f_cbv, vec![op_cbv, h, zero]);
+        let _rb = m.call(body, f_load, vec![op_load, h, zero, iu, mask1, align4]);
+        let next = m.bin(body, Bin::Add, idx, one);
+        m.call(body, f_sink, vec![cond]);
+        m.set_phi(idx, vec![(zero, pre), (next, body)]);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        let before_pre = m.blocks[pre].body.len();
+        m.optimise(REUSE | FIXED);
+
+        assert_eq!(m.blocks[pre].body.len(), before_pre);
+        assert_eq!(m.blocks[body].body.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod clamp_fold_tests {
+    use super::*;
+
+    #[test]
+    fn folds_constant_and_nested_umin_umax() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let ft_bin = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ft_in = m.func_ty(i32t, vec![i32t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i32t]);
+        let f_bin = m.function("dx.op.binary.i32", ft_bin, Some(Attr::ReadNone), false);
+        let f_in = m.function("dx.op.threadId.i32", ft_in, Some(Attr::ReadNone), false);
+        let f_sink = m.function("dx.op.rawBufferStore.i32", ft_sink, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_umin = m.i32(40);
+        let op_umax = m.i32(39);
+        let op_tid = m.i32(93);
+        let zero = m.i32(0);
+        let c16 = m.i32(16);
+        let c100 = m.i32(100);
+        let c200 = m.i32(200);
+        let cmax = m.i32(u32::MAX);
+
+        let x = m.call(b, f_in, vec![op_tid, zero]);
+        // Constant-constant UMin(16, 200) -> 16
+        let k_folded = m.call(b, f_bin, vec![op_umin, c16, c200]);
+        // Nested UMin(UMin(x, 100), 200) -> UMin(x, 100)
+        let inner1 = m.call(b, f_bin, vec![op_umin, x, c100]);
+        let outer1 = m.call(b, f_bin, vec![op_umin, inner1, c200]);
+        // Nested UMin(UMin(x, 200), 100) -> single UMin(x, 100)
+        let inner2 = m.call(b, f_bin, vec![op_umin, x, c200]);
+        let outer2 = m.call(b, f_bin, vec![op_umin, inner2, c100]);
+        // Identities: UMax(x, 0) -> x, UMin(x, u32::MAX) -> x
+        let id1 = m.call(b, f_bin, vec![op_umax, x, zero]);
+        let id2 = m.call(b, f_bin, vec![op_umin, x, cmax]);
+
+        for v in [k_folded, outer1, outer2, id1, id2] {
+            m.call(b, f_sink, vec![v]);
+        }
+        m.terminate(b, Term::Ret);
+
+        m.optimise(DEAD | FOLD | REUSE);
+
+        // Only one dx.op.binary.i32 call should survive: UMin(x, 100) (shared by outer1 & outer2 via REUSE).
+        let binary_calls: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    m.insts[i as usize].op,
+                    Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.binary.i32"
+                )
+            })
+            .collect();
+        assert_eq!(binary_calls.len(), 1);
+    }
+
+    #[test]
+    fn fold_without_dead_drops_unused_binary_decl() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let ft_bin = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i32t]);
+        let f_bin = m.function("dx.op.binary.i32", ft_bin, Some(Attr::ReadNone), false);
+        let f_sink = m.function("dx.op.rawBufferStore.i32", ft_sink, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_umin = m.i32(40);
+        let c16 = m.i32(16);
+        let c200 = m.i32(200);
+        let k_folded = m.call(b, f_bin, vec![op_umin, c16, c200]);
+        m.call(b, f_sink, vec![k_folded]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD);
+
+        assert!(!m.funcs.iter().any(|f| f.name == "dx.op.binary.i32"));
     }
 }

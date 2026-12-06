@@ -110,16 +110,9 @@ const BOUND: u64 = 256 << 20;
 const ARENA: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 
-fn placed_size_enabled() -> bool {
+pub(crate) fn placed_size_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PLACED_TEXTURE_SIZE").is_ok_and(|v| v.trim() == "0"))
-}
-
-/// Said before the title runs, including when the switch keeps the old
-/// query or the title has not made any placed textures yet.
-pub fn placed_size_default() {
-    let state = if placed_size_enabled() { "on" } else { "off" };
-    tracing::info!("defaults: reuse placed texture allocation sizes {state} (LARP_PLACED_TEXTURE_SIZE=0 turns it off)");
 }
 
 /// One driver query per creation is redundant when the size of the piece

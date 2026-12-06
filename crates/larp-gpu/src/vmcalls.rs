@@ -13,7 +13,11 @@
 //! are, so that what an engine hook would spare can be counted in calls.
 //!
 //! Without the `diagnostics` feature [`timed`] is the call alone and the
-//! phases are nothing.
+//! phases are nothing. The write-watch and query tail is counted in every
+//! build, across threads, without tracking phases.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 /// The calls counted.
 #[derive(Clone, Copy)]
@@ -194,22 +198,10 @@ mod stats {
 pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T {
     #[cfg(feature = "diagnostics")]
     {
-        use std::sync::atomic::Ordering::Relaxed;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let r = f();
         let us = started.elapsed().as_micros() as u64;
-        let k = kind(&r) as usize;
-        let phase = stats::NOW.with(|n| n.get().0) as usize;
-        let c = &stats::CALLS[phase][k];
-        c[0].fetch_add(1, Relaxed);
-        c[1].fetch_add(us, Relaxed);
-        if us >= 1000 {
-            c[2].fetch_add(1, Relaxed);
-            c[3].fetch_add(us, Relaxed);
-        }
-        if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
-            stats::LONGEST[1].store(k as u64, Relaxed);
-        }
+        note_phase(kind(&r), us);
         r
     }
     #[cfg(not(feature = "diagnostics"))]
@@ -217,6 +209,83 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
         let _ = kind;
         f()
     }
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_phase(kind: Vm, us: u64) {
+    let k = kind as usize;
+    let phase = stats::NOW.with(|n| n.get().0) as usize;
+    let c = &stats::CALLS[phase][k];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(us, Relaxed);
+    if us >= 1000 {
+        c[2].fetch_add(1, Relaxed);
+        c[3].fetch_add(us, Relaxed);
+    }
+    if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
+        stats::LONGEST[1].store(k as u64, Relaxed);
+    }
+}
+
+/// Answered write-watch calls, refused write-watch calls, and queries:
+/// calls, microseconds, calls of at least a millisecond, their
+/// microseconds, the longest call, and pages asked about (write watch
+/// only). Count the kernel call alone: arranging the ask, reading the
+/// journal, and walking the returned regions are other work. Refused
+/// asks are separate so the cost of crossing reservations is not hidden
+/// among the successful ones, and any asks of the parts count again.
+static TAIL: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+#[inline]
+fn timed_tail<T>(f: impl FnOnce() -> T, classify: impl FnOnce(&T) -> (usize, Vm), pages: usize) -> T {
+    let started = Instant::now();
+    let result = f();
+    let us = started.elapsed().as_micros() as u64;
+    let (row, _kind) = classify(&result);
+    let [calls, total, slow, slow_total, max, asked] = &TAIL[row];
+    calls.fetch_add(1, Relaxed);
+    total.fetch_add(us, Relaxed);
+    if us >= 1000 {
+        slow.fetch_add(1, Relaxed);
+        slow_total.fetch_add(us, Relaxed);
+    }
+    if us > max.load(Relaxed) {
+        max.fetch_max(us, Relaxed);
+    }
+    if pages != 0 {
+        asked.fetch_add(pages as u64, Relaxed);
+    }
+    #[cfg(feature = "diagnostics")]
+    note_phase(_kind, us);
+    result
+}
+
+#[inline]
+pub(crate) fn timed_watch(pages: usize, f: impl FnOnce() -> u32) -> u32 {
+    timed_tail(f, |&result| if result == 0 { (0, Vm::Watch) } else { (1, Vm::WatchFailed) }, pages)
+}
+
+#[inline]
+pub(crate) fn timed_query(f: impl FnOnce() -> usize) -> usize {
+    timed_tail(f, |_| (2, Vm::Query), 0)
+}
+
+/// The one-second present window. Calls from the diagnostic address-space
+/// census are not included: that census does not run in a release build.
+pub(crate) fn tail_line(frames: f64) {
+    let [ok, failed, query] = TAIL.each_ref().map(|row| row.each_ref().map(|v| v.swap(0, Relaxed)));
+    let per = |n| n as f64 / frames;
+    let ms = |us| us as f64 / 1e3;
+    let summary = |[n, us, slow, slow_us, max, _]: [u64; 6]| {
+        format!(
+            "{:.1} calls/frame {:.3} ms/frame (>=1 ms: {slow} calls {:.3} ms/frame; max {:.3} ms)",
+            per(n), ms(us) / frames, ms(slow_us) / frames, ms(max),
+        )
+    };
+    tracing::info!(
+        "VM call tail: GetWriteWatch answered {} {:.0} pages asked/frame, refused {} {:.0} pages asked/frame; VirtualQuery {}",
+        summary(ok), per(ok[5]), summary(failed), per(failed[5]), summary(query),
+    );
 }
 
 /// A write-watch asking was not made: the memory is a known view

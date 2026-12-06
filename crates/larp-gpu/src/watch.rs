@@ -264,7 +264,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = crate::vmcalls::timed(
+    let failed = crate::vmcalls::timed_watch(
+        count,
         || unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -275,7 +276,6 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
                 &mut granularity,
             )
         },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
     ) != 0;
     #[cfg(feature = "diagnostics")]
     calls::note(0, first, last, failed);
@@ -344,7 +344,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         crate::vmcalls::spared();
     }
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
+    let failed = view || crate::vmcalls::timed_watch(
+        count,
         || unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -355,7 +356,6 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                 &mut granularity,
             )
         },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
     ) != 0;
     #[cfg(feature = "diagnostics")]
     if !view {
@@ -402,7 +402,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
 /// Whether an asking the kernel does not answer whole, of memory that is
 /// not view memory from its start, is asked again part by part
 /// ([`writes_by_reservation`]): on, unless `LARP_WATCH_SPLIT=0`.
-fn split_on() -> bool {
+pub(crate) fn split_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WATCH_SPLIT").is_none_or(|v| v != "0"))
 }
@@ -447,10 +447,7 @@ fn writes_by_reservation(j: &mut Journal, first: usize, last: usize) -> Option<V
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = crate::vmcalls::timed(
-            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
-            |_| crate::vmcalls::Vm::Query,
-        );
+        let n = crate::vmcalls::timed_query(|| unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) });
         if n == 0 {
             return None;
         }
@@ -476,7 +473,8 @@ fn writes_by_reservation(j: &mut Journal, first: usize, last: usize) -> Option<V
             j.found.resize(count.max(j.found.len()), 0);
             let mut granularity = 0;
             // SAFETY: the answer buffer holds `count` entries.
-            let failed = crate::vmcalls::timed(
+            let failed = crate::vmcalls::timed_watch(
+                count,
                 || unsafe {
                     GetWriteWatch(
                         WRITE_WATCH_FLAG_RESET,
@@ -487,7 +485,6 @@ fn writes_by_reservation(j: &mut Journal, first: usize, last: usize) -> Option<V
                         &mut granularity,
                     )
                 },
-                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
             ) != 0;
             if !failed {
                 answered += 1;
@@ -763,10 +760,7 @@ fn is_view(start: usize, end: usize) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = crate::vmcalls::timed(
-            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
-            |_| crate::vmcalls::Vm::Query,
-        );
+        let n = crate::vmcalls::timed_query(|| unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) });
         if n == 0 {
             return false;
         }
@@ -957,10 +951,7 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = crate::vmcalls::timed(
-        || unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) },
-        |_| crate::vmcalls::Vm::Query,
-    );
+    let n = crate::vmcalls::timed_query(|| unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) });
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
@@ -1693,7 +1684,7 @@ fn accessible(at: usize, write: bool) -> bool {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let n = crate::vmcalls::timed_query(|| unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) });
     let can = match info.Protect {
         PAGE_READWRITE | PAGE_EXECUTE_READWRITE => true,
         PAGE_READONLY | PAGE_EXECUTE_READ => !write,
@@ -1710,7 +1701,7 @@ fn writable(at: usize) -> bool {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let n = crate::vmcalls::timed_query(|| unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) });
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
