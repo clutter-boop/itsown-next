@@ -130,3 +130,144 @@ impl<'a> DxilProgram<'a> {
         }
     }
 }
+
+/// A function the bitcode's module names: its name, and whether the module
+/// gives its body (else it is a declaration: an intrinsic the compiler
+/// calls, `dx.op.*` and the like).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declared {
+    pub name: String,
+    pub body: bool,
+}
+
+impl DxilProgram<'_> {
+    /// The functions the module names, in the order it declares them.
+    ///
+    /// The console's compiler writes the DXIL of each shader beside its
+    /// GFX10 code; what of it a PC driver could take as it is turns first on
+    /// what it calls, and a declared function's name says that (`dx.op.`
+    /// and the operation's class for DXIL's operations; anything else is an
+    /// LLVM intrinsic or the console's own). Read from the module block's
+    /// global variables and functions, which number the module's values
+    /// in that order, and its value symbol table, which names them; other
+    /// blocks (function bodies, constants, metadata) are stepped over.
+    pub fn functions(&self) -> Result<Vec<Declared>, ShaderError> {
+        use crate::bitread::{Entry, ReadError, Reader};
+        const MODULE_BLOCK: u64 = 8;
+        const VALUE_SYMTAB_BLOCK: u64 = 14;
+        const GLOBALVAR: u64 = 7;
+        const FUNCTION: u64 = 8;
+        const ALIAS: u64 = 9;
+        const VST_ENTRY: u64 = 1;
+        let bad = |e: ReadError| match e {
+            ReadError::Truncated => ShaderError::Malformed("bitcode cut short"),
+            ReadError::Malformed(why) => ShaderError::Malformed(why),
+        };
+        let mut r = Reader::new(self.bitcode);
+        // Per module value: Some(has a body) for a function, None otherwise.
+        let mut values: Vec<Option<bool>> = Vec::new();
+        let mut names: Vec<(u64, String)> = Vec::new();
+        let mut found_module = false;
+        while !r.at_end() {
+            match r.next().map_err(bad)? {
+                Entry::Block(MODULE_BLOCK) if !found_module => {
+                    found_module = true;
+                    r.enter().map_err(bad)?;
+                    loop {
+                        match r.next().map_err(bad)? {
+                            Entry::End => break,
+                            Entry::Block(VALUE_SYMTAB_BLOCK) => {
+                                r.enter().map_err(bad)?;
+                                loop {
+                                    match r.next().map_err(bad)? {
+                                        Entry::End => break,
+                                        Entry::Block(_) => r.skip().map_err(bad)?,
+                                        Entry::Record(rec) if rec.code == VST_ENTRY && !rec.ops.is_empty() => {
+                                            let name: String =
+                                                rec.ops[1..].iter().map(|&c| char::from(c as u8)).collect();
+                                            names.push((rec.ops[0], name));
+                                        }
+                                        Entry::Record(_) => {}
+                                    }
+                                }
+                            }
+                            Entry::Block(_) => r.skip().map_err(bad)?,
+                            Entry::Record(rec) => match rec.code {
+                                GLOBALVAR | ALIAS => values.push(None),
+                                FUNCTION => values.push(Some(rec.ops.get(2).is_some_and(|&proto| proto == 0))),
+                                _ => {}
+                            },
+                        }
+                    }
+                }
+                Entry::Block(_) => r.skip().map_err(bad)?,
+                Entry::End | Entry::Record(_) => {}
+            }
+        }
+        if !found_module {
+            return Err(ShaderError::Malformed("bitcode with no module"));
+        }
+        let mut out: Vec<(u64, Declared)> = names
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let body = (*values.get(id as usize)?)?;
+                Some((id, Declared { name, body }))
+            })
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        Ok(out.into_iter().map(|(_, d)| d).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Module, Term};
+
+    /// A DXIL part around `bitcode`, as the console lays one out (with an
+    /// empty prefix and trailer).
+    fn part(bitcode: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        let size = (24 + bitcode.len()).next_multiple_of(4);
+        p.extend_from_slice(&(0x0006_0066u32).to_le_bytes());
+        p.extend_from_slice(&((size / 4) as u32).to_le_bytes());
+        p.extend_from_slice(b"DXIL");
+        p.extend_from_slice(&0x0106u32.to_le_bytes());
+        p.extend_from_slice(&16u32.to_le_bytes());
+        p.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+        p.extend_from_slice(bitcode);
+        p.resize(size, 0);
+        p
+    }
+
+    #[test]
+    fn names_the_functions_of_a_module_this_crate_writes() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let i8t = m.int(8);
+        let main_ty = m.func_ty(void, vec![]);
+        let main = m.function("main", main_ty, None, true);
+        let load_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let load = m.function("dx.op.loadInput.f32", load_ty, None, false);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+        let store = m.function("dx.op.storeOutput.f32", store_ty, None, false);
+        let entry = m.new_block();
+        let (k4, k0, z8) = (m.i32(4), m.i32(0), m.i8(0));
+        let x = m.call(entry, load, vec![k4, k0, k0, z8, k0]);
+        let k5 = m.i32(5);
+        m.call(entry, store, vec![k5, k0, k0, z8, x]);
+        m.terminate(entry, Term::Ret);
+        let _ = main;
+        let bytes = m.write();
+        let p = part(&bytes);
+        let program = DxilProgram::parse(&p).unwrap();
+        let got = program.functions().unwrap();
+        let want = [("main", true), ("dx.op.loadInput.f32", false), ("dx.op.storeOutput.f32", false)];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, (name, body)) in got.iter().zip(want) {
+            assert_eq!((g.name.as_str(), g.body), (name, body));
+        }
+    }
+}

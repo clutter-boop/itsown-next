@@ -95,11 +95,13 @@ pub(crate) fn kept() -> [u64; 4] {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
+    let mut first = false;
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            first = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -110,7 +112,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 quad: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // (Read once per container, outside the table's lock.)
+    if first {
+        crate::dxilsurvey::seen(stage, &shader.hash, bytes);
+    }
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
