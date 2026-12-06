@@ -604,6 +604,11 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether the replacement expects the usual translation's interface.
+pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.

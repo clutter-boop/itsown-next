@@ -58,6 +58,7 @@ struct Scope {
     width: u32,
     abbrevs: Vec<Vec<Op>>,
     id: u64,
+    end: usize,
 }
 
 /// A bitstream reader over `bytes` (its magic number included).
@@ -86,7 +87,7 @@ impl<'a> Reader<'a> {
         Reader {
             bytes,
             bit: 32,
-            scopes: vec![Scope { width: 2, abbrevs: Vec::new(), id: u64::MAX }],
+            scopes: vec![Scope { width: 2, abbrevs: Vec::new(), id: u64::MAX, end: bytes.len() * 8 }],
             info: Vec::new(),
             pending: None,
         }
@@ -100,7 +101,7 @@ impl<'a> Reader<'a> {
             return Err(ReadError::Malformed("a fixed field over 64 bits"));
         }
         let end = self.bit.checked_add(width as usize).ok_or(ReadError::Truncated)?;
-        if end > self.bytes.len() * 8 {
+        if end > self.scope().end {
             return Err(ReadError::Truncated);
         }
         let mut value = 0u64;
@@ -126,7 +127,7 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         loop {
             let piece = self.read(width)?;
-            if shift >= 64 {
+            if shift >= 64 || (piece & (high - 1)) > (u64::MAX >> shift) {
                 return Err(ReadError::Malformed("a variable-width value over 64 bits"));
             }
             value |= (piece & (high - 1)) << shift;
@@ -139,7 +140,7 @@ impl<'a> Reader<'a> {
 
     fn align32(&mut self) -> Result<(), ReadError> {
         self.bit = self.bit.next_multiple_of(32);
-        if self.bit > self.bytes.len() * 8 {
+        if self.bit > self.scope().end {
             return Err(ReadError::Truncated);
         }
         Ok(())
@@ -167,6 +168,9 @@ impl<'a> Reader<'a> {
                         return Err(ReadError::Malformed("the end of a block at the top level"));
                     }
                     self.align32()?;
+                    if self.bit != self.scope().end {
+                        return Err(ReadError::Malformed("end of block disagrees with its size"));
+                    }
                     self.scopes.pop();
                     return Ok(Entry::End);
                 }
@@ -202,7 +206,7 @@ impl<'a> Reader<'a> {
 
     fn define(&mut self) -> Result<Vec<Op>, ReadError> {
         let n = self.vbr(5)?;
-        let mut ops = Vec::with_capacity(n as usize);
+        let mut ops = Vec::with_capacity(n.min(64) as usize);
         let mut i = 0;
         while i < n {
             if self.read(1)? == 1 {
@@ -247,6 +251,9 @@ impl<'a> Reader<'a> {
                 Op::Array => {
                     let element = *abbrev.get(i + 1).ok_or(ReadError::Malformed("an array with no element"))?;
                     let n = self.vbr(6)?;
+                    if matches!(element, Op::Literal(_) | Op::Fixed(0)) || n > (self.scope().end - self.bit) as u64 {
+                        return Err(ReadError::Malformed("invalid abbreviated array"));
+                    }
                     for _ in 0..n {
                         fields.push(self.scalar(element)?);
                     }
@@ -257,7 +264,8 @@ impl<'a> Reader<'a> {
                     let n = self.vbr(6)? as usize;
                     self.align32()?;
                     let start = self.bit / 8;
-                    let bytes = self.bytes.get(start..start + n).ok_or(ReadError::Truncated)?.to_vec();
+                    let end = start.checked_add(n).filter(|&e| e <= self.scope().end / 8).ok_or(ReadError::Truncated)?;
+                    let bytes = self.bytes[start..end].to_vec();
                     self.bit += n * 8;
                     self.align32()?;
                     blob = Some(bytes);
@@ -275,19 +283,20 @@ impl<'a> Reader<'a> {
 
     fn header(&mut self) -> Result<(u64, u32, usize), ReadError> {
         let id = self.pending.take().ok_or(ReadError::Malformed("no block announced"))?;
-        let width = self.vbr(4)? as u32;
+        let width = self.vbr(4)?;
+        if !(2..=32).contains(&width) {
+            return Err(ReadError::Malformed("invalid block abbreviation width"));
+        }
         self.align32()?;
         let words = self.read(32)? as usize;
-        Ok((id, width, words))
+        let end = words.checked_mul(32).and_then(|n| self.bit.checked_add(n))
+            .filter(|&e| e <= self.scope().end).ok_or(ReadError::Truncated)?;
+        Ok((id, width as u32, end))
     }
 
     /// Steps over the block [`Reader::next`] just announced.
     pub fn skip(&mut self) -> Result<(), ReadError> {
-        let (_, _, words) = self.header()?;
-        let end = self.bit.checked_add(words * 32).ok_or(ReadError::Truncated)?;
-        if end > self.bytes.len() * 8 {
-            return Err(ReadError::Truncated);
-        }
+        let (_, _, end) = self.header()?;
         self.bit = end;
         Ok(())
     }
@@ -296,9 +305,9 @@ impl<'a> Reader<'a> {
     /// block is read whole here (its abbreviations kept for the blocks they
     /// name) and the reader is after it.
     pub fn enter(&mut self) -> Result<(), ReadError> {
-        let (id, width, _) = self.header()?;
+        let (id, width, end) = self.header()?;
         let abbrevs = self.info.iter().find(|(b, _)| *b == id).map(|(_, a)| a.clone()).unwrap_or_default();
-        self.scopes.push(Scope { width, abbrevs, id });
+        self.scopes.push(Scope { width, abbrevs, id, end });
         if id == BLOCKINFO {
             self.blockinfo()?;
         }
@@ -312,6 +321,9 @@ impl<'a> Reader<'a> {
             match id {
                 END_BLOCK => {
                     self.align32()?;
+                    if self.bit != self.scope().end {
+                        return Err(ReadError::Malformed("end of BLOCKINFO disagrees with its size"));
+                    }
                     self.scopes.pop();
                     return Ok(());
                 }

@@ -52,6 +52,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 mod dxilsurvey;
+mod dxiltranslate;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;

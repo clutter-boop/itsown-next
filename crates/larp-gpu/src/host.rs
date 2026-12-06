@@ -12360,6 +12360,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::dxilsurvey::report();
+            crate::dxiltranslate::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
