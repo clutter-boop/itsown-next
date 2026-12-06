@@ -128,7 +128,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
-pub use hostmem::{title_physical_pages, title_wc_heap};
+pub use hostmem::{title_physical_commit, title_physical_lock, title_physical_pages, title_wc_heap};
 pub use titleviews::title_memory_view;
 /// Whether the title's submissions are prepared and sent on the layer's
 /// submission thread (`submitter`; on by default), for the startup line
