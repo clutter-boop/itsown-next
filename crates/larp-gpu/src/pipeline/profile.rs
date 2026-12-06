@@ -94,12 +94,13 @@ pub(super) fn start(build: &str) {
 }
 
 pub(super) fn hot() -> Option<&'static Hot> {
-    SESSION.get()?.hot.as_ref()
+    SESSION.get()?.hot.as_ref().filter(|_| super::make::hot_replayable() != Some(false))
 }
 
 pub(super) fn mode() -> &'static str {
     match SESSION.get() {
-        Some(s) if s.hot.is_some() => "hot",
+        Some(s) if s.hot.is_some() && super::make::hot_replayable() == Some(true) => "hot",
+        Some(s) if s.hot.is_some() && super::make::hot_replayable().is_none() => "hot_validating",
         Some(_) => "full_collecting",
         None if on() => "full_unavailable",
         None => "full_disabled",

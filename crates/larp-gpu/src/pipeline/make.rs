@@ -586,6 +586,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || (HOLD.load(Ordering::Relaxed) && validating_hot())
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -825,14 +826,56 @@ fn queue(p: &Arc<Pending>) {
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if profile::hot().is_none() {
+    let queue_live = if profile::hot().is_some() {
+        let mut live = LIVE_BEFORE_REPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        match hot_replayable() {
+            None => {
+                live.push(p.clone());
+                false
+            }
+            Some(hot) => !hot,
+        }
+    } else {
+        true
+    };
+    if queue_live {
         queue(&p);
     }
     p
+}
+
+static LISTED: std::sync::Once = std::sync::Once::new();
+
+/// A well-formed profile is only a candidate until at least one of its
+/// keys can be replayed from both stores. Keep title creations meanwhile
+/// so the full gate can still warm them if those files are empty, stale
+/// or damaged. The lock makes publishing the decision and taking the
+/// buffered creations one operation with respect to `created`.
+static HOT_REPLAYABLE: OnceLock<bool> = OnceLock::new();
+static LIVE_BEFORE_REPLAY: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+pub(super) fn hot_replayable() -> Option<bool> {
+    HOT_REPLAYABLE.get().copied()
+}
+
+fn validating_hot() -> bool {
+    hot_replayable().is_none() && profile::hot().is_some()
+}
+
+fn decide_replay(replayable: bool) {
+    let live = {
+        let mut live = LIVE_BEFORE_REPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = HOT_REPLAYABLE.set(replayable);
+        std::mem::take(&mut *live)
+    };
+    if !replayable {
+        for p in live {
+            queue(&p);
+        }
+    }
 }
 
 /// Queues the profiled first uses, or every pipeline the list of earlier runs names
@@ -860,9 +903,11 @@ fn listed() {
         WARM_LISTED.store(list.len() as u64, Ordering::Relaxed);
         if let Some(hot) = profile::hot() {
             if listed_hot(hot, &list) {
-                LISTED_QUEUED.store(true, Ordering::Relaxed);
+                LISTED_QUEUED.store(true, Ordering::Release);
+                return;
             }
-            return;
+            decide_replay(false);
+            tracing::info!("pipeline warmup: no first-use entries can be replayed; using the full gate");
         }
         let containers = super::created::containers();
         let with_variant = super::created::quads();
@@ -901,11 +946,14 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        if profile::hot().is_some() {
+            decide_replay(false);
+        }
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -919,34 +967,38 @@ fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
     let selected: HashSet<_> = hot.keys.iter().map(|key| key.base.as_str()).collect();
     let mut records = HashMap::new();
     for entry in list {
-        if HOT_CLOSED.load(Ordering::Relaxed) {
-            return false;
-        }
         let key = entry.key();
         if selected.contains(key.as_str()) {
             records.insert(key, entry);
         }
     }
-    HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
     let hashes = records.values().flat_map(|entry| entry.shaders.iter().map(|(_, hash)| hash.as_str())).collect();
     let containers = super::created::containers_for(&hashes, &HOT_CLOSED);
     for key in &hot.keys {
         if HOT_CLOSED.load(Ordering::Relaxed) {
-            return false;
+            break;
         }
         let Some(entry) = records.get(&key.base) else { continue };
         let shaders: Option<Vec<Arc<Shader>>> = entry.shaders.iter().map(|(stage, hash)| {
             containers.get(hash).map(|container| super::shader(stage, container))
         }).collect();
         let Some(shaders) = shaders else { continue };
-        let base = shared(Pending::new(shaders, entry.graphics()));
+        let graphics = entry.graphics();
+        if shaders.is_empty() || super::skipped_shader(&shaders).is_some() || (key.quad && graphics.is_none()) {
+            continue;
+        }
+        if hot_replayable().is_none() {
+            HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
+            decide_replay(true);
+        }
+        let base = shared(Pending::new(shaders, graphics));
         if key.quad {
             queue(&shared(Pending::quad_of(&base)));
         } else {
             queue(&base);
         }
     }
-    true
+    hot_replayable() == Some(true)
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -972,6 +1024,8 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
 /// A single deadline for optional work: a late history scan or a stuck
 /// compile must not restart the wait at the title's render-phase hook.
+/// History validation counts against it, but the choice of gate must
+/// be known first: an unusable profile cannot release the full gate.
 /// Give the existing workers time to cover the first uses, but not the
 /// minutes a full queue takes on the menu. The full gate with no usable
 /// profile has no cap; a draw's correctness wait has none either where
@@ -993,6 +1047,9 @@ fn warm_started() -> Instant {
 /// queue lock excludes worker claims and late speculative enqueues while
 /// closing the gate, so no such work can start after it gives input back.
 fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
+    if hot_replayable() != Some(true) {
+        return None;
+    }
     if let Some(reason) = HOT_RELEASE.get() {
         return Some(*reason);
     }
@@ -1062,20 +1119,22 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    if validating_hot() {
+        LISTED.call_once(listed);
+    }
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    let reason = if let Some(hot) = profile::hot() {
-        loop {
+    let reason = loop {
+        if let Some(hot) = profile::hot() {
             if let Some(reason) = close_hot(hot) {
                 break reason;
             }
-            std::thread::sleep(Duration::from_millis(50));
+        } else if (hot_replayable() != Some(false) || LISTED_QUEUED.load(Ordering::Acquire))
+            && WAITING.load(Ordering::Relaxed) == 0
+        {
+            break "full_queue_finished";
         }
-    } else {
-        while WAITING.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        "full_queue_finished"
+        std::thread::sleep(Duration::from_millis(50));
     };
     AT_PHASES.store(false, Ordering::Relaxed);
     let _ = PLAYING_SINCE.set(Instant::now());
@@ -1116,6 +1175,7 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let listed_queued = LISTED_QUEUED.load(Ordering::Acquire);
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1141,7 +1201,7 @@ fn progress() {
             }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && listed_queued && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                     warm_summary("menu", "full_queue_finished", warm_started().elapsed());
