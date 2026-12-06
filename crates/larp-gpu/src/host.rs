@@ -11344,7 +11344,8 @@ impl Batch {
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
-        if ahead {
+        // Diagnostics still count the ranges filtered out as known views.
+        if ahead && (cfg!(feature = "diagnostics") || !crate::watch::asking_kept()) {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
