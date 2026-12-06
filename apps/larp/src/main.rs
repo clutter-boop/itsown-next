@@ -241,7 +241,12 @@ fn exit_quietly_when_stdout_closes() {
             .map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or_default();
-        if message.starts_with("failed printing to stdout") {
+        // ERROR_BROKEN_PIPE and ERROR_NO_DATA: the reader is gone. Other
+        // write errors (a full disk) still fail loudly.
+        let pipe_closed = ["(os error 109)", "(os error 232)"]
+            .iter()
+            .any(|code| message.ends_with(code));
+        if message.starts_with("failed printing to stdout") && pipe_closed {
             std::process::exit(0);
         }
         default(info);
