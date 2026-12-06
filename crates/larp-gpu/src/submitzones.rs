@@ -1,19 +1,25 @@
-//! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
-//! present, the frame event wait, the layer's places around a submission
-//! ([`enter`]), the stages of a submission one after another inside it
+//! The submit path's zones in the profiler and in the slow-call report:
+//! the title's queue calls and present, the frame event wait, the layer's
+//! places around a submission ([`enter`]), the stages of a submission
+//! one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
 //! ([`within`], [`host`]).
 //!
 //! A place entered is a zone until its guard goes; a stage is a zone from
 //! its [`to`] until the next one or the end of the place it is in. A place
 //! entered inside a stage is a zone inside the stage's, its own stages end
-//! with it, and the stage goes on after it: zones end in the order they
-//! began.
+//! with it, and the stage goes on after it. The report uses the same
+//! nesting, charging only the innermost zone and keeping the outer
+//! call's name even when it changes stages. It does not need the profiler.
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::fmt::Write;
+use std::time::Instant;
 use larp_tracy::Zone;
+
+mod timing;
+use timing::{Reports, SlowCall, Timing};
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -84,9 +90,87 @@ pub(crate) enum Kind {
     Host,
 }
 
+const PLACES: usize = Place::FrameWait as usize + 1;
+const BUCKETS: usize = PLACES + 2;
+const NAMES: [&str; BUCKETS] = [
+    "waiting for the submission lock",
+    "planning the card's order",
+    "checking for blocked flights",
+    "sweep",
+    "preparing the submission",
+    "the write-watch asking",
+    "steps",
+    "preludes",
+    "flushes",
+    "snapshots",
+    "sending copy pieces",
+    "sending textures",
+    "sending small copies",
+    "marking the card's time before the send",
+    "execute and signal",
+    "after the send",
+    "finishing a waited-for submission",
+    "the title's ExecuteCommandLists",
+    "joining the line of flights",
+    "keeping fewer than 256 lists in the air",
+    "resetting landed lists",
+    "release_held",
+    "the title's present",
+    "the title's queue Signal",
+    "the title's queue Wait",
+    "frame event wait",
+    "waiting for landings or the card",
+    "host calls",
+];
+
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static TIMING: RefCell<Timing<BUCKETS>> = const { RefCell::new(Timing::new()) };
+}
+
+fn push(bucket: usize, reportable: bool) {
+    TIMING.with_borrow_mut(|timing| timing.push(bucket, reportable, Instant::now()));
+}
+
+fn pop() {
+    if let Some(call) = TIMING.with_borrow_mut(|timing| timing.pop(Instant::now())) {
+        report(call);
+    }
+}
+
+/// Only the thread writing the line looks up the PC's memory. Neither
+/// the clock nor the skipped-call counters are shared by ordinary calls.
+#[cold]
+fn report(call: SlowCall<BUCKETS>) {
+    static REPORTS: Reports = Reports::new();
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
+    let Some(line) = REPORTS.start(call.total) else {
+        return;
+    };
+    let outer = if call.outer == Place::Join as usize {
+        "execute_late on the submission thread"
+    } else {
+        NAMES[call.outer]
+    };
+    let mut buckets = String::new();
+    for (bucket, time) in call.longest() {
+        if !buckets.is_empty() {
+            buckets.push_str(", ");
+        }
+        let _ = write!(buckets, "{} {} ms", NAMES[bucket], time.as_millis());
+    }
+    let pc = crate::host::pc_memory().map_or_else(|| "not known".to_owned(), |pc| {
+        let mb = |bytes: u64| bytes >> 20;
+        format!("{} MB free, {} MB committed of a limit of {} MB", mb(pc.free), mb(pc.committed), mb(pc.commit_limit))
+    });
+    let (more, longest) = line.take_skipped();
+    tracing::info!(
+        "submissions: a slow call: {outer} {} ms: {buckets}; the PC: {pc}; {more} more slow calls since the last line, the longest {longest} ms",
+        call.total.as_millis()
+    );
 }
 
 fn of(place: Place) -> Zone {
@@ -133,6 +217,9 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let reportable = matches!(place, Place::Queue | Place::Present | Place::Release)
+        || (matches!(place, Place::Join) && crate::submitter::here());
+    push(place as usize, reportable);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -143,6 +230,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    push(Place::Lock as usize, false);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -153,20 +241,21 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if !larp_tracy::ON {
-            return;
+        if larp_tracy::ON {
+            // Its last stage, then itself, then the stage it interrupted
+            // goes on.
+            drop(STAGE.with(|s| s.take()));
+            drop(self.zone.take());
+            let outer = self.outer.take();
+            STAGE.with(|s| *s.borrow_mut() = outer);
         }
-        // Its last stage, then itself, then the stage it interrupted
-        // goes on: zones end in the order they began.
-        drop(STAGE.with(|s| s.take()));
-        drop(self.zone.take());
-        let outer = self.outer.take();
-        STAGE.with(|s| *s.borrow_mut() = outer);
+        pop();
     }
 }
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    TIMING.with_borrow_mut(|timing| timing.replace(place as usize, Instant::now()));
     if !larp_tracy::ON {
         return;
     }
@@ -175,8 +264,29 @@ pub(crate) fn to(place: Place) {
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
 
-/// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
+/// A wait or host call within a place, until the guard goes.
+#[must_use]
+pub(crate) struct Within {
+    _zone: Zone,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        pop();
+    }
+}
+
+pub(crate) fn within(kind: Kind) -> Within {
+    let bucket = match kind {
+        Kind::Landings => PLACES,
+        Kind::Lock => Place::Lock as usize,
+        Kind::Host => PLACES + 1,
+    };
+    push(bucket, false);
+    Within { _zone: wait_zone(kind) }
+}
+
+fn wait_zone(kind: Kind) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
         return Zone::off();

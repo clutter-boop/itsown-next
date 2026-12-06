@@ -395,13 +395,36 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some(m)
+}
+
+pub(crate) struct PcMemory {
+    pub(crate) free: u64,
+    pub(crate) total: u64,
+    pub(crate) committed: u64,
+    pub(crate) commit_limit: u64,
+}
+
+/// The PC's available physical memory and commit figures, in bytes, as
+/// Windows reports them to this process.
+pub(crate) fn pc_memory() -> Option<PcMemory> {
+    let m = memory_status()?;
+    Some(PcMemory {
+        free: m.ullAvailPhys,
+        total: m.ullTotalPhys,
+        committed: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+        commit_limit: m.ullTotalPageFile,
+    })
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -470,7 +493,6 @@ fn sweep() {
 /// memory then pays for.
 fn log_memory() {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     static SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 != 0 {
@@ -487,17 +509,13 @@ fn log_memory() {
             mb(p.PeakPagefileUsage as u64)
         )
     });
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let pc = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| {
+    let pc = pc_memory().map(|pc| {
         format!(
             "{} MB free of {} MB, {} MB committed of a limit of {} MB",
-            mb(m.ullAvailPhys),
-            mb(m.ullTotalPhys),
-            mb(m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile)),
-            mb(m.ullTotalPageFile)
+            mb(pc.free),
+            mb(pc.total),
+            mb(pc.committed),
+            mb(pc.commit_limit)
         )
     });
     let card = host().and_then(Host::video_memory).map(|[budget, used, _, shared]| {
