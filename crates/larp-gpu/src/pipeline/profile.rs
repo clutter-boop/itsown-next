@@ -97,7 +97,9 @@ struct Replay {
 static SESSION: OnceLock<Session> = OnceLock::new();
 static SHADERS: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn use_profile_cache(dir: PathBuf) {
+/// Keeps the first-use profile in the already validated shader cache
+/// directory, so clearing the translations also clears the profile.
+pub fn use_profile_cache(dir: PathBuf) {
     let _ = SHADERS.set(dir);
 }
 

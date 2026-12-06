@@ -28,11 +28,9 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(&dir) {
+    match Cache::open(dir) {
         Ok(cache) => {
-            if CACHE.set(cache).is_ok() {
-                crate::pipeline::use_profile_cache(dir);
-            }
+            let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
