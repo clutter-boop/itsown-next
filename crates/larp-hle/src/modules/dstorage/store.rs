@@ -437,7 +437,7 @@ pub(crate) struct Wanted<'a> {
 /// zlib alone is not stored: its inflate is a small part of the requests'
 /// time, and a hit would read more bytes than the source it saves.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0 && !(request.options & ZLIB != 0 && zlib_kept(request)) {
         return None;
     }
     match STATE.load(Relaxed) {
@@ -457,6 +457,32 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         file,
     })
 }
+
+/// Whether a request with zlib and no BCPack is served and kept here too
+/// (`LARP_DSTORAGE_CACHE_ZLIB=1`; off by default): one whose decoded size
+/// is at least [`ZLIB_LEAST`]. Such a request is inflated at every read
+/// otherwise, on the storage workers that share the processors with the
+/// title's threads; a hit is a read of the store and a copy. It costs disk
+/// (decoded bytes are larger than the compressed ones, and the store's cap
+/// counts them, `LARP_DSTORAGE_CACHE_GB`), and smaller requests cost more
+/// to look up than to inflate.
+fn zlib_kept(request: &Request) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DSTORAGE_CACHE_ZLIB").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "dstorage: zlib requests of {} KiB or more are kept in the decoded-result store too",
+                ZLIB_LEAST >> 10
+            );
+        }
+        on
+    });
+    on && u64::from(request.destination_size) >= ZLIB_LEAST
+}
+
+/// The least decoded size of a zlib request [`zlib_kept`] keeps.
+const ZLIB_LEAST: u64 = 64 << 10;
 
 /// A stored result read back: the data record, the decoded bytes at its end.
 pub(crate) struct Stored {
