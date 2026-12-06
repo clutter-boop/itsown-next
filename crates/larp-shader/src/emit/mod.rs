@@ -193,6 +193,20 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether `listed_shift` skips the `SLOT_SHIFTS` upload-heap load when
+/// `BYTES_IN_HEAP` is set (`LARP_SKIP_HEAP_SHIFT`, on by default; `0`
+/// restores the unconditional load + select).
+pub(crate) fn skip_heap_shift() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SKIP_HEAP_SHIFT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// Whether `f16_bits(..., rtz=true)` emits hardware `dx.op.legacyF32ToF16`
 /// instead of software bit-twiddling (`LARP_HW_F16_RTZ`, on by default;
 /// `0` restores software RTZ conversion).
@@ -206,7 +220,6 @@ pub(crate) fn hw_f16_rtz() -> bool {
             != Some("0")
     })
 }
-
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

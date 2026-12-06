@@ -3039,6 +3039,11 @@ impl StepFrom {
     }
 }
 
+struct DeferredHeapPass {
+    frame: u64,
+    heap: crate::descriptor::HeldHeap,
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
@@ -3051,6 +3056,9 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    /// Where the first shader that picks buffers from the heap asks for
+    /// its copies. Replaced before any submission planning reads steps.
+    HeapPass(DeferredHeapPass),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -3075,6 +3083,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Marker positions in `copies`, in recording order. Lists without
+    /// a pass need neither an allocation nor a scan of their steps.
+    heap_passes: Vec<usize>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3162,6 +3173,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            heap_passes,
             uploads,
             upload_bytes,
             kept,
@@ -3189,6 +3201,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        heap_passes.clear();
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -4468,6 +4481,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
                 Step::Run(_) => item(5, 0, 0, 0, None),
                 Step::Host(_) => continue,
+                Step::HeapPass(_) => unreachable!("heap pass before card-order planning"),
             });
         }
     }
@@ -5003,6 +5017,7 @@ fn blocked_by_steps<'a>(
             }
             Step::Run(_) => return Some((WHY_RUN, None)),
             Step::GpuWrite(..) | Step::Host(_) => {}
+            Step::HeapPass(_) => unreachable!("heap pass before checking flights"),
         }
     }
     read_stat.map(|stat| (WHY_READ, stat))
@@ -8634,6 +8649,15 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        if crate::draw::heap_pass_on_submit() {
+            // The pass mirrors slots, queues uploads for the drain below,
+            // and retires old copies without submitting or settling.
+            // Keep the pass and the send in one submission order even
+            // when the submitter falls back to its caller.
+            for list in runs {
+                list.resolve_heap_passes();
+            }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -10109,6 +10133,72 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn defer_heap_pass(&self, frame: u64, heap: &crate::descriptor::Heap) {
+        let mut deferred = self.deferred();
+        if deferred.heap_passes.iter().rev().any(|&at| {
+            let Step::HeapPass(pass) = &deferred.copies[at] else { unreachable!() };
+            pass.frame == frame && std::ptr::eq(pass.heap.get(), heap)
+        }) {
+            return;
+        }
+        let at = deferred.copies.len();
+        deferred.heap_passes.push(at);
+        deferred.copies.push(Step::HeapPass(DeferredHeapPass { frame, heap: crate::descriptor::HeldHeap::new(heap) }));
+    }
+
+    /// The detached list is ours until it is sent. Take its steps out
+    /// while mirroring: releasing pins can destroy resources, and owned
+    /// uses take the deferred lock themselves. They observe open buffer
+    /// locks now, not when the shader was recorded.
+    fn resolve_heap_passes(&self) {
+        let (mut copies, mut refreshed, mut markers) = {
+            let mut deferred = self.deferred();
+            if deferred.heap_passes.is_empty() {
+                return;
+            }
+            (
+                std::mem::take(&mut deferred.copies),
+                std::mem::take(&mut deferred.refreshed),
+                std::mem::take(&mut deferred.heap_passes),
+            )
+        };
+        let replacements = markers
+            .drain(..)
+            .map(|at| {
+                let Step::HeapPass(pass) = &copies[at] else { unreachable!() };
+                if !crate::draw::take_heap_pass_frame(pass.frame) {
+                    return (at, Vec::new());
+                }
+                let heap = pass.heap.get();
+                let spans = crate::draw::State::run_heap_pass(heap, heap.host().unwrap(), None);
+                let mut added = Vec::with_capacity(spans.len());
+                for (shadow, from, to) in spans.iter() {
+                    let ask = Ask::sized(crate::askwhy::Who::HeapViews, to - from);
+                    if shadow.only_held() {
+                        shadow.owned_use(self, *from, to - from, ask);
+                    } else {
+                        let len = (to - from).min(shadow.left(*from));
+                        added.push(Step::Refresh(shadow.clone(), *from as usize, len as usize, ask));
+                    }
+                }
+                (at, added)
+            })
+            .collect();
+        use crate::heap_pass::StepKind;
+        crate::heap_pass::splice(&mut copies, replacements, &mut refreshed, |step| match step {
+            Step::Copy(..) | Step::Run(_) => StepKind::Reset,
+            Step::Refresh(shadow, from, len, _) =>
+                StepKind::Refresh((std::sync::Arc::as_ptr(shadow) as usize, *from, *len)),
+            Step::Exact(shadow, from, len, _) =>
+                StepKind::Refresh((std::sync::Arc::as_ptr(shadow) as usize, *from, *len | 1 << 63)),
+            _ => StepKind::Other,
+        });
+        let mut deferred = self.deferred();
+        deferred.copies = copies;
+        deferred.refreshed = refreshed;
+        deferred.heap_passes = markers;
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     ///
     /// Each copy is done at submission through the kernel, which reports a
@@ -10884,6 +10974,7 @@ impl HostList {
                     Step::Run(_) => at!("step: work that may write title memory"),
                     Step::Host(_) | Step::HostRead(..) => at!("step: host work"),
                     Step::GpuWrite(..) => at!("step: shader writes declared"),
+                    Step::HeapPass(_) => unreachable!("heap pass before running deferred steps"),
                 })
             } else {
                 larp_tracy::Zone::off()
@@ -10896,6 +10987,7 @@ impl HostList {
                 .then(std::time::Instant::now);
             let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
+                Step::HeapPass(_) => unreachable!("heap pass before running deferred steps"),
                 &Step::Copy(dst, src, len, made) => {
                     #[cfg(feature = "diagnostics")]
                     {
