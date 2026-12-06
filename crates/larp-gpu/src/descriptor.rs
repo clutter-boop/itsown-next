@@ -66,6 +66,7 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    picks: std::sync::OnceLock<Box<std::sync::Mutex<crate::draw::Picks>>>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -74,6 +75,17 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Submission may read our allocation even after the title lets go of
+    /// its heap reference. A placed heap, by contrast, is only an address
+    /// the title lent us: holding its wrapper cannot keep those bytes.
+    pub(crate) fn owned(&self) -> bool {
+        self.memory.is_some()
+    }
+
+    pub(crate) fn picks(&self) -> &std::sync::Mutex<crate::draw::Picks> {
+        self.picks.get_or_init(Default::default)
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -127,6 +139,32 @@ impl Heap {
     /// the heap is so tested with no division.
     pub(crate) fn end(&self) -> u64 {
         increment(self.desc.kind).map_or(self.start, |step| self.start + u64::from(step) * u64::from(self.desc.count))
+    }
+}
+
+/// A title heap reference travelling to the heap pass. Its backing and its
+/// host heap live inside the wrapper; neither is borrowed from a recorder.
+pub(crate) struct HeldHeap(usize);
+
+impl HeldHeap {
+    pub(crate) fn new(heap: &Heap) -> Self {
+        debug_assert!(heap.owned());
+        let this = std::ptr::from_ref(heap).cast();
+        // SAFETY: as for the inline pass, the bound heap must still be
+        // alive when the title records a draw with it. From here the
+        // list has its own reference, independent of the recorder.
+        assert!(unsafe { object::try_add_ref(this) });
+        Self(this as usize)
+    }
+
+    pub(crate) fn get(&self) -> &Heap {
+        heap(self.0 as This)
+    }
+}
+
+impl Drop for HeldHeap {
+    fn drop(&mut self) {
+        release(self.0 as This);
     }
 }
 
@@ -1322,6 +1360,42 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// The resources a heap pass looked at, kept through the inspection that
+/// follows mirroring. Released after the slot lock is let go: this may be
+/// the last reference, whose release takes the view table's write lock.
+/// A slot can inspect its current record and, in diagnostics, the record
+/// it used to show. Each names at most two resources (a UAV and its counter).
+#[derive(Default)]
+pub(crate) struct ViewPins([usize; 4]);
+
+impl Drop for ViewPins {
+    fn drop(&mut self) {
+        for &resource in self.0.iter().take_while(|&&r| r != 0) {
+            crate::resource::resource_release(resource as This);
+        }
+    }
+}
+
+fn pinned_view_at(i: u32, generation: u32, pins: &mut ViewPins) -> Option<View> {
+    if generation >> KIND_SHIFT != 0 {
+        return view_at(i, generation);
+    }
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = views.list.get(i as usize)?;
+    if *current != generation {
+        return None;
+    }
+    for resource in view.resources().into_iter().filter(|&r| r != 0) {
+        // SAFETY: the last release takes VIEWS for writing before it
+        // destroys a resource the submitting thread could find here.
+        if !unsafe { object::try_add_ref(resource as This) } {
+            return None;
+        }
+        *pins.0.iter_mut().find(|r| **r == 0).unwrap() = resource;
+    }
+    Some(view.clone())
+}
+
 /// Diagnostics: what the record at a handle names ([`named`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) enum Named {
@@ -1701,6 +1775,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        picks: Default::default(),
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

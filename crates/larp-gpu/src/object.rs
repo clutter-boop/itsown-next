@@ -76,6 +76,19 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Takes a reference found in a registry that keeps the allocation alive
+/// until the lookup ends, even if the last release has already begun.
+/// Zero belongs to that release: a lookup must not bring the object back.
+pub(crate) unsafe fn try_add_ref(this: This) -> bool {
+    // SAFETY: the caller keeps the header allocated during the lookup.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n != 0).then(|| n.checked_add(1)).flatten()
+        })
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
