@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod submitter;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

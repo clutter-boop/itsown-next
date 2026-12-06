@@ -452,8 +452,15 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        // Behind the runs released before it, which may be
+                        // with the submission thread.
+                        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                            if !crate::host::late_signal(fence, value) {
+                                crate::fence::set(fence as This, value);
+                            }
+                        });
+                        if let Some(job) = crate::submitter::behind_handed(job) {
+                            job();
                         }
                     }
                 }
@@ -727,6 +734,22 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
     }
+    // Behind what the submission thread holds, if it holds anything.
+    if crate::submitter::on() {
+        let at = fence as usize;
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if !crate::host::late_signal(at, value) {
+                crate::fence::signal(at as This, value);
+            }
+        });
+        match crate::submitter::behind_handed(job) {
+            None => return S_OK,
+            Some(job) => {
+                job();
+                return S_OK;
+            }
+        }
+    }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     if crate::host::late_signal(fence as usize, value) {
@@ -948,6 +971,8 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
+    // Nothing handed to the submission thread goes past the present.
+    crate::submitter::drain();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
