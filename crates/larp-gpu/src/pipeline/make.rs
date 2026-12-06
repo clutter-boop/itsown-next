@@ -895,6 +895,7 @@ fn decide_replay(replayable: bool) {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
+    super::report_translation_build();
     HOLD.store(true, Ordering::Relaxed);
     warm_started();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1103,6 +1104,11 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
     let (selected, ready, failed) = profile::hot().map_or((0, 0, 0), |hot| {
         (hot.keys.len(), hot.ready.load(Ordering::Relaxed), hot.failed.load(Ordering::Relaxed))
     });
+    // The interval meter can miss the tail of either gate. Keep its
+    // samples independent and report process totals at the release.
+    let (shader_cache_hits_total, shader_cache_misses_total) = crate::shader_cache::counts();
+    let [pso_blob_hits_total, pso_blob_misses_total, pso_blob_refused_total, pso_blob_damaged_total] =
+        super::blobs::outcomes();
     tracing::info!(
         gate,
         mode = profile::mode(),
@@ -1119,6 +1125,12 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
         still_queued = waiting(),
         speculative_busy = SPECULATIVE_BUSY.load(Ordering::Relaxed),
         history_scanned = LISTED_QUEUED.load(Ordering::Relaxed),
+        shader_cache_hits_total,
+        shader_cache_misses_total,
+        pso_blob_hits_total,
+        pso_blob_misses_total,
+        pso_blob_refused_total,
+        pso_blob_damaged_total,
         "pipeline warmup: gate released"
     );
 }

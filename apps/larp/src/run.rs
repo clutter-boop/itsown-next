@@ -31,7 +31,7 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, env!("LARP_RUNNER_REVISION"));
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

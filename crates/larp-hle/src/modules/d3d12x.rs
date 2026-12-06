@@ -36,8 +36,8 @@ fn host_gpu_failed(what: &str) -> ! {
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+pub fn use_shader_cache(dir: std::path::PathBuf, runner_revision: &'static str) {
+    larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"), runner_revision);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 

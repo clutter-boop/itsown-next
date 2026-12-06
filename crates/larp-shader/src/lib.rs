@@ -10,6 +10,7 @@ pub mod bitread;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
+mod defaults;
 pub mod emit;
 pub mod gfx10;
 pub mod io;
@@ -20,6 +21,7 @@ pub mod spill;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
+pub use defaults::*;
 pub use dxil::{DxilLayout, DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
@@ -42,17 +44,19 @@ pub enum ShaderError {
 
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
-/// rebuild that changed no file here keeps them (the fork larp-amd,
-/// 4436f8f1). Every source file of the crate but the data files of the
-/// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
-/// tables read by the code of `emit::by_hash` and `emit::sites`): each
-/// translation is kept by what of them applies to its program instead
+/// rebuild that changed no file here keeps them. Keep any mixed-use source
+/// here unless it is known not to affect the translation or its metadata.
+/// The defaults display only reads the translator's switches; the DXIL
+/// reader and its bit reader inspect input bitcode for the survey, CLI
+/// and replacement validation, not for lowering the console's native
+/// program. Replacements are applied after the cache. The data files of
+/// the rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`)
+/// instead contribute only what applies to each program
 /// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
-        include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
@@ -89,25 +93,6 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// Whether the upload-heap slot shift load is skipped where the heap's
-/// bytes say it can be (`LARP_SKIP_HEAP_SHIFT`; on by default), for the
-/// same line.
-pub fn skip_heap_shift() -> bool {
-    emit::skip_heap_shift()
-}
-
-/// Whether constant and nested `UMin`/`UMax` clamps are folded in
-/// `bitcode::opt` (`LARP_FOLD_CLAMPS`; on by default), for the same line.
-pub fn fold_clamps() -> bool {
-    emit::fold_clamps()
-}
-
-/// Whether loop-invariant pure and fixed-read ops are hoisted in
-/// `bitcode::opt` (`LARP_SHADER_LICM`; on by default), for the same line.
-pub fn shader_licm() -> bool {
-    emit::shader_licm()
-}
-
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
@@ -119,3 +104,14 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_SKIP_HEAP_SHIFT",
 ];
+
+#[cfg(test)]
+#[test]
+fn translation_sources_include_codegen_but_not_inspection_or_defaults() {
+    let sources = sources();
+    assert!(sources.contains(&include_str!("emit/lower.rs")));
+    assert!(sources.contains(&include_str!("emit/host.rs")));
+    assert!(!sources.contains(&include_str!("defaults.rs")));
+    assert!(!sources.contains(&include_str!("dxil.rs")));
+    assert!(!sources.contains(&include_str!("bitread.rs")));
+}

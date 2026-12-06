@@ -939,8 +939,25 @@ pub fn stacks_at_stall(dump: fn()) {
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
-pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+pub fn use_pipeline_cache(dir: std::path::PathBuf, runner_revision: &'static str) {
+    let _ = RUNNER_REVISION.set(runner_revision);
     blobs::use_pipeline_cache(dir);
+}
+
+static RUNNER_REVISION: OnceLock<&'static str> = OnceLock::new();
+
+/// Report the same fingerprint the cache will use, at the first
+/// pipeline creation, before the warmup workers start. The device's
+/// wave width and descriptor limits are not known when the runner
+/// opens the cache. The Git revision is only for comparing logs,
+/// not an input to the cache key.
+fn report_translation_build() {
+    let translation_fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
+    tracing::info!(
+        runner_revision = RUNNER_REVISION.get().copied().unwrap_or("unknown"),
+        translation_fingerprint = %translation_fingerprint,
+        "shader cache: startup fingerprint"
+    );
 }
 
 /// Reads the title's last first-use trace before it can begin creating
