@@ -161,10 +161,11 @@ def summarize(lines):
         rows["Windows with gap >100 ms"] = f"{spikes} of {len(presents)} ({spikes / len(presents):.1%})"
         worst = ", ".join(f"{ms / 1000:.2f} s" for ms in sorted(maxima, reverse=True)[:3])
         rows["Worst present gaps"] = f"{worst} (largest window maxima)"
-        if median(p99) > 0 and min(p99) > 0:
+        if min(p99) > 0:
+            fps_lows = [1000 / gap for gap in p99]
             rows["1% low"] = (
                 f"exact not in log; FPS proxy (1000/window p99): "
-                f"median {1000 / median(p99):.2f}, worst {1000 / max(p99):.2f}"
+                f"median {median(fps_lows):.2f}, worst {min(fps_lows):.2f}"
             )
     rows["Slow calls >=100 ms"] = (
         f"at least {slow_lines + slow_suppressed:,} ({slow_lines:,} detailed, {slow_suppressed:,} rate-limited); "

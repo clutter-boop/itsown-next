@@ -75,6 +75,14 @@ class PerfSummaryTests(unittest.TestCase):
                       "Pipeline memory", "Staging", "Heap pass", "Upload heap"):
             self.assertNotEqual(rows[label], MISSING, label)
 
+    def test_even_number_of_windows_uses_median_of_fps_proxies(self):
+        rows = summarize([
+            "times between presents over 150 frames: shortest 0.7 ms, median 33.1, "
+            f"95th percentile 34.0, 99th {p99:.1f}, longest 150.0;"
+            for p99 in (40, 100)
+        ])
+        self.assertIn("median 17.50, worst 10.00", rows["1% low"])
+
 
 if __name__ == "__main__":
     unittest.main()
