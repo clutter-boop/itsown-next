@@ -946,6 +946,21 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Raw requests to the mip layer's own heap buffers can read straight
+/// into them. The request keeps that allocation alive through completion,
+/// and it never has the title memory's write guards.
+fn direct_mip_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_DIRECT_MIP_READ").is_none_or(|value| value != "0");
+        tracing::info!(
+            "dstorage: direct reads into mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0 turns them off)",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -986,7 +1001,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        let bounce = options & MEMORY_SOURCE == 0
+            && !(matches!(into, Some(Destination::Buffer(_))) && direct_mip_read());
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
