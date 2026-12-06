@@ -895,6 +895,7 @@ fn decide_replay(replayable: bool) {
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
 fn listed() {
+    super::report_translation_build();
     HOLD.store(true, Ordering::Relaxed);
     warm_started();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
