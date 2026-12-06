@@ -956,7 +956,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 /// Raw requests to the mip layer's own heap buffers can read straight
 /// into them. The request keeps that allocation alive through completion,
 /// and it never has the title memory's write guards.
-fn direct_mip_read() -> bool {
+pub fn direct_mip_read() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_DSTORAGE_DIRECT_MIP_READ").is_none_or(|value| value != "0");

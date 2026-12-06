@@ -402,7 +402,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
 /// Whether an asking the kernel does not answer whole, of memory that is
 /// not view memory from its start, is asked again part by part
 /// ([`writes_by_reservation`]): on, unless `LARP_WATCH_SPLIT=0`.
-fn split_on() -> bool {
+pub(crate) fn split_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_WATCH_SPLIT").is_none_or(|v| v != "0"))
 }

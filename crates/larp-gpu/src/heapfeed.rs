@@ -279,12 +279,6 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The staging switch, reported at launch even when direct writes to the
-/// fed heap mean it does not cut any staging arenas.
-pub fn staging_default() {
-    crate::staging::log_default();
-}
-
 pub(crate) fn staging_figures() -> Option<[u64; 4]> {
     FEED.try_lock().ok().map(|f| f.staging.figures())
 }
