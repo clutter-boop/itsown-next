@@ -173,10 +173,6 @@ pub fn watch_split() -> bool {
 pub fn dxil_survey() -> bool {
     dxilsurvey::on()
 }
-/// [`larp_shader::hw_f16_rtz`], for the same line.
-pub fn hw_f16_rtz() -> bool {
-    larp_shader::hw_f16_rtz()
-}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()

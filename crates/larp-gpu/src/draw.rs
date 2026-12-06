@@ -1599,6 +1599,11 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// The time through flattening the picked spans (including the lock and
+/// descriptor discovery), the number and time of full passes within that
+/// total pass work, and time to record span uses on the submitting thread.
+/// The refresh steps that run later are not part of either recording time.
+pub(crate) static HEAP_PASS_COST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -3794,6 +3799,7 @@ impl State {
         let spans = picks.flatten();
         drop(owned_picks);
         drop(kept);
+        let discovery_us = started.elapsed().as_micros() as u64;
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -3832,7 +3838,13 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let pass_us = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(pass_us, Ordering::Relaxed);
+        HEAP_PASS_COST[0].fetch_add(discovery_us, Ordering::Relaxed);
+        if all {
+            HEAP_PASS_COST[1].fetch_add(1, Ordering::Relaxed);
+            HEAP_PASS_COST[2].fetch_add(pass_us, Ordering::Relaxed);
+        }
         // Every 300th pass (some 10 s), what the pass made ready, at the
         // level a release build logs: for a slowdown over a long session.
         static PASSES_SEEN: AtomicU64 = AtomicU64::new(0);

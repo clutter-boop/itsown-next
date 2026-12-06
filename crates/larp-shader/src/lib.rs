@@ -89,12 +89,6 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// Whether f32-to-f16 narrowing toward zero uses the hardware conversion
-/// (`LARP_HW_F16_RTZ`; on by default), for the startup line of defaults.
-pub fn hw_f16_rtz() -> bool {
-    emit::hw_f16_rtz()
-}
-
 /// Whether the upload-heap slot shift load is skipped where the heap's
 /// bytes say it can be (`LARP_SKIP_HEAP_SHIFT`; on by default), for the
 /// same line.
@@ -118,7 +112,6 @@ pub fn shader_licm() -> bool {
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
     "LARP_FOLD_CLAMPS",
-    "LARP_HW_F16_RTZ",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LICM",

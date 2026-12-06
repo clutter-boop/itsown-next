@@ -626,6 +626,52 @@ mod memory_site_tests {
     }
 }
 
+#[cfg(test)]
+mod f16_tests {
+    use super::*;
+    use crate::dxil::{DxilProgram, ShaderKind};
+
+    #[test]
+    fn rtz_does_not_emit_the_host_half_conversion() {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: Vec::new(),
+        };
+        let p = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: vec![Block {
+                offset: 0, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit: Exit::End,
+            }],
+            inputs: Vec::new(),
+        };
+        let parts = Parts {
+            native: &native, p: &p, st: &crate::structure::structure(&p).unwrap(),
+            io: &Io::default(), res: &Resources::default(),
+            inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+        };
+        let empty = HashSet::new();
+        let bad = HashMap::new();
+        let mut l = Lower::new(&parts, &bad, &empty, &empty, &empty);
+        let x = l.s.m.f32(0x3300_0001);
+        l.f16_bits(x, true);
+        l.s.m.terminate(l.cur, Term::Ret);
+        let bits = l.s.m.write();
+        let program = DxilProgram {
+            kind: ShaderKind::Compute, shader_model: (6, 6), dxil_version: 0x106,
+            bitcode: &bits, prefix: &[], trailer: &[],
+        };
+        let functions = program.functions().unwrap();
+        assert_eq!(functions.len(), 1, "{functions:?}");
+        assert_eq!(functions[0].name, "main");
+    }
+}
+
 /// What a thread knows behind a branch a stripped form left out ([`Lower::gone`]).
 #[derive(Debug, Clone, Copy)]
 struct Gone {
@@ -4823,18 +4869,15 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
+    /// Do this on the bits even toward zero: `legacyF32ToF16` on WARP can round up
+    /// at the bottom of the half range (0x33000001 becomes 0x0001 instead of 0x0000)
+    /// and replaces NaN payloads (0x7fc02000 becomes 0x7fff instead of 0x7e01).
+    /// f32 denormals round to a signed zero either way; an overflow is infinity to
+    /// nearest, the largest half toward zero; a NaN keeps the top of its payload,
+    /// quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if rtz && super::hw_f16_rtz() {
-            return self
-                .s
-                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

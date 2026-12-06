@@ -53,8 +53,8 @@ pub fn report_defaults() {
          (LARP_PLACED_TEXTURE_SIZE=0), the completed current staging arena reused {} (LARP_STAGING_REUSE_CURRENT=0), \
          physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0), \
          write-watch askings split by reservation {} (LARP_WATCH_SPLIT=0), the Reflex sleep before the game tick {} \
-         (LARP_REFLEX_SLEEP=0), hardware f16 narrowing toward zero in shaders {} (LARP_HW_F16_RTZ=0), the heap slot \
-         shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), constant and nested shader UMin/UMax clamps \
+         (LARP_REFLEX_SLEEP=0), the heap slot shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), \
+         constant and nested shader UMin/UMax clamps \
          folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=0), \
          the DXIL survey {} (LARP_DXIL_SURVEY=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
@@ -69,7 +69,6 @@ pub fn report_defaults() {
         state(modules::xmem::commit_on_map()),
         state(larp_gpu::watch_split()),
         state(larp_gpu::reflex_sleep()),
-        state(larp_gpu::hw_f16_rtz()),
         state(larp_gpu::skip_heap_shift()),
         state(larp_gpu::fold_clamps()),
         state(larp_gpu::shader_licm()),

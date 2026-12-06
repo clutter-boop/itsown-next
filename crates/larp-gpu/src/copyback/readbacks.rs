@@ -124,10 +124,24 @@ impl Readback {
         add(BUFFER_BYTES, self.len as u64);
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
+            CACHED_BYTES.fetch_add(self.len as u64, Relaxed);
         }
         Some(buffer)
     }
 }
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        let buffers = self.buffers.get_mut().unwrap_or_else(|e| e.into_inner());
+        CACHED_BYTES.fetch_sub(self.len as u64 * buffers.len() as u64, Relaxed);
+    }
+}
+
+/// Capacity kept in buffer slots now, including slots of objects held
+/// alive by a flight. A temporary buffer past the four-slot limit is
+/// counted at use but is not retained here; reusing a slot does not
+/// increase the cache's size.
+static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// By start; they do not overlap.
 static OBJECTS: RwLock<BTreeMap<usize, Arc<Readback>>> = RwLock::new(BTreeMap::new());
@@ -197,7 +211,8 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+const USED_CAPACITY: usize = 41;
+const N: usize = 42;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -423,6 +438,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Span>, frame: u64) {
         return;
     }
     let mut backs = Vec::with_capacity(copies.len());
+    let mut capacity = 0;
     for c in copies {
         #[cfg(feature = "diagnostics")]
         let compare = c.verify.is_some();
@@ -434,6 +450,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Span>, frame: u64) {
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, (c.to - c.from) as u64);
+            capacity += c.rb.len as u64;
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
@@ -448,6 +465,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Span>, frame: u64) {
             verify: c.verify,
         });
     }
+    add(USED_CAPACITY, capacity);
     last.defer_readback_backs(backs);
 }
 
@@ -678,6 +696,25 @@ fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
 }
 
 // ----- The report -----
+
+/// The same recorded copies on both sides of the comparison: the full
+/// logical width of each buffer used (even when reused), and the span
+/// actually copied into it, from the first written byte to the last.
+/// These are traffic per frame, not allocations or physical heap use.
+/// Diagnostic verifies are not part of the comparison.
+pub(crate) fn capacity_line(frames: f64) {
+    static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let [copies, bytes, capacity] = std::array::from_fn(|i| {
+        let now = EVER[[COPIES, COPY_BYTES, USED_CAPACITY][i]].load(Relaxed);
+        now.saturating_sub(LAST[i].swap(now, Relaxed))
+    });
+    let mib = |bytes| bytes as f64 / (1 << 20) as f64;
+    tracing::info!(
+        "readback buffer capacity: {:.3} MiB cached now; per frame {:.2} recorded copies, {:.3} MiB buffer capacity used \
+         for {:.3} MiB touched spans",
+        mib(CACHED_BYTES.load(Relaxed)), copies as f64 / frames, mib(capacity) / frames, mib(bytes) / frames,
+    );
+}
 
 /// The frame lines (diagnostics; `super::report`).
 #[cfg(feature = "diagnostics")]
