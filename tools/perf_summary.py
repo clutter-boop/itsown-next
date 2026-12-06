@@ -42,7 +42,7 @@ UPLOAD = re.compile(
     rf"fed graphics heap: wrote {NUMBER} MB directly per frame, queued {NUMBER} MB for copies per frame"
 )
 FEATURES = {
-    "DXIL survey": r"^DXIL survey: (.+?; shader models: [^;]+; with the console's XDAT table: [^;]+; not read: [^;]+)",
+    "DXIL survey": r"^DXIL survey: (.+?; shader models: [^;]*; with the console's XDAT table: [^;]+; not read: [^;]+)",
     "DXIL survey diagnostics": r"^DXIL survey diagnostics: (.+?); examples:",
     "By pool": r"\bby pool: ((?:[^;]+; ){2}[^;]+)",
     "Physical page work": r"\bphysical page work since the start: ([^;]+; the physical page table held [^;]+)",

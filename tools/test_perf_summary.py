@@ -83,6 +83,11 @@ class PerfSummaryTests(unittest.TestCase):
         ])
         self.assertIn("median 17.50, worst 10.00", rows["1% low"])
 
+    def test_dxil_survey_retains_unread_counts_when_no_models_are_known(self):
+        report = "7 shaders read (); shader models: ; with the console's XDAT table: 0; not read: bad container 7"
+        rows = summarize(["DXIL survey: " + report + "; GFX10 programs by wave size: "])
+        self.assertEqual(rows["DXIL survey"], report)
+
 
 if __name__ == "__main__":
     unittest.main()
