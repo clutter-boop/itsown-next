@@ -2542,7 +2542,9 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        if !crate::draw::heap_pass_on_submit() {
+            crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -3232,8 +3234,15 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
-extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+pub(crate) extern "system" fn resource_release(this: This) -> u32 {
+    object::release_boxed_held::<Resource, ()>(this, || {
+        // The heap pass tries to take a reference with VIEWS held for
+        // reading. After the count reaches zero, take it for writing and
+        // unpublish the records before starting the object's destructor.
+        if crate::draw::heap_pass_on_submit() {
+            crate::descriptor::forget(this as usize);
+        }
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
