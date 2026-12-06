@@ -10,8 +10,10 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -629,8 +631,39 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+/// The mapping table is held across the OS map and first-commit calls.
+/// Count the whole hold so the memory line can distinguish a slow commit
+/// from other work that also excludes every user of the table.
+struct PhysicalGuard {
+    lock: Option<MutexGuard<'static, Physical>>,
+    acquired: Instant,
+}
+
+impl Deref for PhysicalGuard {
+    type Target = Physical;
+
+    fn deref(&self) -> &Physical {
+        self.lock.as_deref().unwrap()
+    }
+}
+
+impl DerefMut for PhysicalGuard {
+    fn deref_mut(&mut self) -> &mut Physical {
+        self.lock.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for PhysicalGuard {
+    fn drop(&mut self) {
+        let held = self.acquired.elapsed();
+        drop(self.lock.take());
+        larp_gpu::title_physical_lock(held.as_nanos() as u64);
+    }
+}
+
+fn physical() -> PhysicalGuard {
+    let lock = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    PhysicalGuard { lock: Some(lock), acquired: Instant::now() }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1269,15 +1302,22 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
+    let began = Instant::now();
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let mapped = unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    // Read the error before the timing or accounting can make another host call.
+    let error = mapped.is_null().then(std::io::Error::last_os_error);
+    let ns = began.elapsed().as_nanos() as u64;
+    if error.is_none() {
         // Counted once per page: two views committing the same page at
         // once both commit it, and only the one that sets its bit counts it.
         let fresh = pages.filter(|&i| committed[i / 64].fetch_or(1 << (i % 64), Release) >> (i % 64) & 1 == 0).count();
         larp_gpu::title_physical_pages(0, (fresh * PAGE) as i64);
+        larp_gpu::title_physical_commit((fresh * PAGE) as u64, ns, false);
         return true;
     }
-    let error = std::io::Error::last_os_error();
+    larp_gpu::title_physical_commit(0, ns, true);
+    let error = error.unwrap();
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,

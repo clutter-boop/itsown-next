@@ -375,6 +375,43 @@ pub fn title_physical_pages(allocated: i64, committed: i64) {
     }
 }
 
+// Cumulative, because the first commits can all finish before the first
+// frame reports. The time in the table includes the time in these calls.
+static PHYSICAL_COMMIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PHYSICAL_LOCK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A first-view commit attempt: bytes newly committed (not the full view),
+/// time in the Windows commit call, and whether the call was refused.
+pub fn title_physical_commit(bytes: u64, ns: u64, refused: bool) {
+    for (counter, by) in PHYSICAL_COMMIT.iter().zip([1, bytes, ns, u64::from(refused)]) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+}
+
+/// Time the physical-page table was held, not time waiting to acquire it.
+pub fn title_physical_lock(ns: u64) {
+    PHYSICAL_LOCK[0].fetch_add(1, Ordering::Relaxed);
+    PHYSICAL_LOCK[1].fetch_add(ns, Ordering::Relaxed);
+    PHYSICAL_LOCK[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+fn physical_work() -> String {
+    let [calls, bytes, ns, refused] = PHYSICAL_COMMIT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let [locks, held, longest] = PHYSICAL_LOCK.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if locks == 0 {
+        return String::new();
+    }
+    format!(
+        "; physical page work since the start: {calls} first-view commit attempts ({refused} refused), {:.1} MB newly \
+         committed, {:.2} ms in Windows commit calls; the physical page table held {locks} times for {:.2} ms \
+         (longest {:.2} ms)",
+        bytes as f64 / (1 << 20) as f64,
+        ns as f64 / 1e6,
+        held as f64 / 1e6,
+        longest as f64 / 1e6,
+    )
+}
+
 /// The title's write-combined heap as its allocator counts it: bytes
 /// handed out, the heap's size, and the largest allocation made so far.
 /// Zeros before the title made the heap.
@@ -456,7 +493,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}; host \
-         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}",
+         pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -502,6 +539,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(allocated),
                 mb(committed)
             ),
-        }
+        },
+        physical_work(),
     );
 }

@@ -127,7 +127,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
-pub use hostmem::{title_physical_pages, title_wc_heap};
+pub use hostmem::{title_physical_commit, title_physical_lock, title_physical_pages, title_wc_heap};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
