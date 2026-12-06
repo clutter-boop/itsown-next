@@ -1,8 +1,10 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
+//! the usable first-use profile names ([`listed_hot`], [`profile`]), or
+//! every prior and live creation if there is no profile ([`listed`]).
+//! The title is held at its menu and again at the end of render-phase
+//! creation for this warmup, with the count across the picture
+//! ([`holding_input`], [`wait_until_all_made`], [`progress`]).
+//! Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
 //! made at the first draw, each held the title's thread for its making
@@ -13,8 +15,8 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
-//! A graphics pipeline made before any draw asked for it is released as
-//! soon as it is made ([`Pending::make`]): what its making leaves is its
+//! A graphics pipeline outside the bounded hot set that nothing asked for
+//! is released as soon as it is made ([`Pending::make`]): what its making leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
 //! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
@@ -34,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
+use super::{Shader, profile};
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -107,7 +109,7 @@ impl Pending {
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
+    /// one of the bounded hot set, if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
@@ -136,7 +138,8 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let hot = profile::hot().filter(|hot| hot.contains(&self.key));
+        let warming = hot.is_none() && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -157,7 +160,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || hot.is_some() || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -167,9 +170,13 @@ impl Pending {
             asked
         };
         if keep {
+            let ready = made.is_some();
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            kept.fetch_add(u64::from(ready), Ordering::Relaxed);
             let _ = self.made.set(made);
+            if let Some(hot) = hot {
+                hot.finished(&self.key, ready);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -316,12 +323,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        let base = p.base.as_deref().unwrap_or(p.as_ref());
+        if p.base.is_some() {
+            super::created::note_quad(&base.key);
+        }
+        profile::first_ask(&base.key, p.base.is_some(), frame);
     }
     if p.made.get().is_none() {
+        let began = Instant::now();
         start(p, REQUESTED);
         if waits_for_all() {
             wait_for(p, frame);
@@ -331,6 +341,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_lasting(p, frame);
             }
         }
+        note_demand(frame, began.elapsed());
     }
     p.made.get()?.as_ref()
 }
@@ -461,6 +472,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_none() {
+            WORKER_WAITS.fetch_add(1, Ordering::Relaxed);
+        }
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
@@ -768,6 +782,9 @@ fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_none() {
+        WORKER_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
@@ -778,7 +795,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -812,11 +829,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if profile::hot().is_none() {
+        queue(&p);
+    }
     p
 }
 
-/// Queues every pipeline the list of earlier runs names
+/// Queues the profiled first uses, or every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
 /// seconds, before its menu; from then the workers have the whole set, the
@@ -834,9 +853,17 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// creations do.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    warm_started();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
+        WARM_LISTED.store(list.len() as u64, Ordering::Relaxed);
+        if let Some(hot) = profile::hot() {
+            if listed_hot(hot, &list) {
+                LISTED_QUEUED.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let containers = super::created::containers();
         let with_variant = super::created::quads();
         let target_sets: HashSet<String> = list
@@ -883,6 +910,45 @@ fn listed() {
     progress();
 }
 
+/// Replays exact first uses in the recorded order, including only the quad
+/// variants the last run really asked for. The remaining creations stay on
+/// disk, not in a second work queue: even a below-normal thread can occupy
+/// the driver or a core for seconds once it has started a pipeline. The
+/// title's live creations share these pending objects but do not queue more.
+fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
+    let selected: HashSet<_> = hot.keys.iter().map(|key| key.base.as_str()).collect();
+    let mut records = HashMap::new();
+    for entry in list {
+        if HOT_CLOSED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let key = entry.key();
+        if selected.contains(key.as_str()) {
+            records.insert(key, entry);
+        }
+    }
+    HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
+    let hashes = records.values().flat_map(|entry| entry.shaders.iter().map(|(_, hash)| hash.as_str())).collect();
+    let containers = super::created::containers_for(&hashes, &HOT_CLOSED);
+    for key in &hot.keys {
+        if HOT_CLOSED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(entry) = records.get(&key.base) else { continue };
+        let shaders: Option<Vec<Arc<Shader>>> = entry.shaders.iter().map(|(stage, hash)| {
+            containers.get(hash).map(|container| super::shader(stage, container))
+        }).collect();
+        let Some(shaders) = shaders else { continue };
+        let base = shared(Pending::new(shaders, entry.graphics()));
+        if key.quad {
+            queue(&shared(Pending::quad_of(&base)));
+        } else {
+            queue(&base);
+        }
+    }
+    true
+}
+
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -904,11 +970,84 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// A single deadline for optional work: a late history scan or a stuck
+/// compile must not restart the wait at the title's render-phase hook.
+/// Give the existing workers time to cover the first uses, but not the
+/// minutes a full queue takes on the menu. The full gate with no usable
+/// profile has no cap; a draw's correctness wait has none either where
+/// the watchdog is fed.
+const HOT_LIMIT: Duration = Duration::from_secs(15);
+static HOT_CLOSED: AtomicBool = AtomicBool::new(false);
+static HOT_RELEASE: OnceLock<&'static str> = OnceLock::new();
+static WARM_LISTED: AtomicU64 = AtomicU64::new(0);
+static HOT_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static HOT_CANCELLED: AtomicU64 = AtomicU64::new(0);
+
+fn warm_started() -> Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Called by either gate. Remove only work not yet started; entries promoted
+/// by a real draw remain requested and their wait is not curtailed. The
+/// queue lock excludes worker claims and late speculative enqueues while
+/// closing the gate, so no such work can start after it gives input back.
+fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
+    if let Some(reason) = HOT_RELEASE.get() {
+        return Some(*reason);
+    }
+    let reason = if hot.remaining() == 0 {
+        "hot_set_finished"
+    } else if warm_started().elapsed() >= HOT_LIMIT {
+        "wall_time_cap"
+    } else {
+        return None;
+    };
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !HOT_CLOSED.swap(true, Ordering::Relaxed) {
+        let mut cancelled = 0;
+        for p in queue.queued.drain(..) {
+            if p.queue_state.load(Ordering::Relaxed) == QUEUED {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                cancelled += 1;
+            }
+        }
+        HOT_CANCELLED.store(cancelled, Ordering::Relaxed);
+        WAITING.fetch_sub(cancelled, Ordering::Relaxed);
+    }
+    Some(*HOT_RELEASE.get_or_init(|| reason))
+}
+
+fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
+    let (selected, ready, failed) = profile::hot().map_or((0, 0, 0), |hot| {
+        (hot.keys.len(), hot.ready.load(Ordering::Relaxed), hot.failed.load(Ordering::Relaxed))
+    });
+    tracing::info!(
+        gate,
+        mode = profile::mode(),
+        reason,
+        ms = elapsed.as_millis() as u64,
+        since_warmup_start_ms = warm_started().elapsed().as_millis() as u64,
+        listed = WARM_LISTED.load(Ordering::Relaxed),
+        selected,
+        ready,
+        failed,
+        finished_jobs = FINISHED.load(Ordering::Relaxed),
+        deferred_listed = HOT_DEFERRED.load(Ordering::Relaxed),
+        cancelled_hot = HOT_CANCELLED.load(Ordering::Relaxed),
+        still_queued = waiting(),
+        speculative_busy = SPECULATIVE_BUSY.load(Ordering::Relaxed),
+        history_scanned = LISTED_QUEUED.load(Ordering::Relaxed),
+        "pipeline warmup: gate released"
+    );
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Returns when no pipeline is queued or being made: called on the
+/// Returns when the blocking warm set has finished or used its time.
+/// Without a usable first-use profile the set is the entire queue. Called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
 /// (`frame_render_phases_create`).
@@ -925,15 +1064,30 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let reason = if let Some(hot) = profile::hot() {
+        loop {
+            if let Some(reason) = close_hot(hot) {
+                break reason;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        while WAITING.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        "full_queue_finished"
+    };
     AT_PHASES.store(false, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
-    );
+    let _ = PLAYING_SINCE.set(Instant::now());
+    profile::phases_done();
+    if profile::hot().is_none() {
+        tracing::info!(
+            queued_at_its_start = waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        );
+    }
+    warm_summary("render_phases", reason, began.elapsed());
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -966,11 +1120,31 @@ fn progress() {
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && let Some(hot) = profile::hot() {
+                if let Some(reason) = close_hot(hot) {
+                    HOLD.store(false, Ordering::Relaxed);
+                    warm_summary("menu", reason, warm_started().elapsed());
+                    if shown.take().is_some() {
+                        crate::overlay::hide_top();
+                    }
+                    batch_from = FINISHED.load(Ordering::Relaxed);
+                } else if shown != Some((hot.ready.load(Ordering::Relaxed), hot.keys.len() as u64)) {
+                    let ready = hot.ready.load(Ordering::Relaxed);
+                    let selected = hot.keys.len() as u64;
+                    shown = Some((ready, selected));
+                    crate::overlay::show_at_top(progress_panel(ready, selected));
+                }
+                continue;
+            }
+            if profile::hot().is_some() {
+                continue;
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    warm_summary("menu", "full_queue_finished", warm_started().elapsed());
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1104,16 +1278,20 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let (p, speculative) = if let Some(p) = requested {
+            (p, false)
+        } else {
+            let p = std::iter::from_fn(|| self.queued.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
+            (p, true)
+        };
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, speculative))
     }
 }
 
@@ -1125,7 +1303,9 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority != REQUESTED
+        && (HOT_CLOSED.load(Ordering::Relaxed) || p.queue_state.load(Ordering::Relaxed) >= priority)
+    {
         return;
     }
     if !workers() {
@@ -1135,6 +1315,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if priority == QUEUED && HOT_CLOSED.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -1143,11 +1326,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, Option<Instant>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some((p, speculative)) = queue.pop() {
+            let began = speculative.then(|| {
+                SPECULATIVE_BUSY.fetch_add(1, Ordering::Relaxed);
+                if PLAYING_SINCE.get().is_some() {
+                    SPECULATIVE_STARTED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
+                }
+                Instant::now()
+            });
+            return (p, began);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1190,10 +1380,13 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, speculative) = next();
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        if let Some(start) = speculative {
+                            spec_finished(start);
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -1210,6 +1403,94 @@ fn workers() -> bool {
         }
         running
     })
+}
+
+/// The time blocked in `ready` includes both making on the recording
+/// thread and sleeping for a worker. Aggregate by title frame, not
+/// pipeline, because a single slow frame can ask for several pipelines
+/// and recording threads can finish out of order. A ring bounds the
+/// bookkeeping; sums across threads express thread work, not elapsed time.
+struct Demand {
+    frame_us: [(u64, u64); 64],
+    total_us: u64,
+    max_frame_us: u64,
+}
+
+impl Demand {
+    const fn new() -> Self {
+        Self { frame_us: [(u64::MAX, 0); 64], total_us: 0, max_frame_us: 0 }
+    }
+}
+
+static DEMAND: Mutex<Demand> = Mutex::new(Demand::new());
+static WORKER_WAITS: AtomicU64 = AtomicU64::new(0);
+static PLAYING_SINCE: OnceLock<Instant> = OnceLock::new();
+static SPECULATIVE_BUSY: AtomicU64 = AtomicU64::new(0);
+static SPECULATIVE_STARTED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
+static SPECULATIVE_FINISHED_IN_PLAY: AtomicU64 = AtomicU64::new(0);
+static SPECULATIVE_IN_PLAY_US: AtomicU64 = AtomicU64::new(0);
+
+fn note_demand(frame: u64, took: Duration) {
+    let us = took.as_micros() as u64;
+    let mut demand = DEMAND.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = &mut demand.frame_us[(frame % 64) as usize];
+    if bucket.0 != frame {
+        *bucket = (frame, 0);
+    }
+    bucket.1 += us;
+    let frame_us = bucket.1;
+    demand.total_us += us;
+    demand.max_frame_us = demand.max_frame_us.max(frame_us);
+}
+
+fn spec_finished(began: Instant) {
+    if let Some(playing) = PLAYING_SINCE.get() {
+        let overlap = began.max(*playing).elapsed();
+        SPECULATIVE_FINISHED_IN_PLAY.fetch_add(1, Ordering::Relaxed);
+        SPECULATIVE_IN_PLAY_US.fetch_add(overlap.as_micros() as u64, Ordering::Relaxed);
+    }
+    SPECULATIVE_BUSY.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// One INFO sample alongside frame times, including the work which came
+/// and went between queue-size samples. Speculative time is the portion
+/// after render-phase release and is charged when a job finishes; busy
+/// covers earlier jobs still running at the sample.
+pub(super) fn report_work(frames: f64) {
+    static LAST: Mutex<[u64; 7]> = Mutex::new([0; 7]);
+    let (hits, misses) = crate::shader_cache::counts();
+    let [loaded, absent, refused, damaged] = super::blobs::outcomes();
+    let now = [MADE_HERE.load(Ordering::Relaxed), hits, misses, loaded, absent, refused, damaged];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let [made_here, hits, misses, loaded, absent, refused, damaged] =
+        std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+    *last = now;
+    drop(last);
+    let demand = {
+        let mut demand = DEMAND.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *demand, Demand::new())
+    };
+    tracing::info!(
+        mode = profile::mode(),
+        in_play = PLAYING_SINCE.get().is_some(),
+        frames = frames as u64,
+        made_here,
+        worker_waits = WORKER_WAITS.swap(0, Ordering::Relaxed),
+        wait_ms = demand.total_us as f64 / 1e3,
+        wait_ms_per_frame = demand.total_us as f64 / 1e3 / frames.max(1.0),
+        max_frame_wait_ms = demand.max_frame_us as f64 / 1e3,
+        shader_cache_hits = hits,
+        shader_cache_misses = misses,
+        pso_blob_hits = loaded,
+        pso_blob_misses = absent,
+        pso_blob_refused = refused,
+        pso_blob_damaged = damaged,
+        speculative_started_in_play = SPECULATIVE_STARTED_IN_PLAY.swap(0, Ordering::Relaxed),
+        speculative_finished_in_play = SPECULATIVE_FINISHED_IN_PLAY.swap(0, Ordering::Relaxed),
+        speculative_in_play_ms = SPECULATIVE_IN_PLAY_US.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        speculative_busy = SPECULATIVE_BUSY.load(Ordering::Relaxed),
+        "pipeline work: since the last frame report"
+    );
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to

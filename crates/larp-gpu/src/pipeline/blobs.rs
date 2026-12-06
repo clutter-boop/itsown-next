@@ -147,9 +147,13 @@ pub(crate) fn save_created() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+            return;
+        }
         _ => {}
     }
+    super::profile::save();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -673,12 +677,20 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::profile::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Counts the outcomes of real cached-PSO attempts. The on-disk metadata
+/// shortcut for an unsolicited graphics pipeline is not a cache hit:
+/// it did not build a live PSO or validate the driver bytes.
+pub(super) fn outcomes() -> [u64; 4] {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+    [LOADED.load(Relaxed), COUNTS.absent.load(Relaxed), refused, COUNTS.damaged.load(Relaxed)]
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

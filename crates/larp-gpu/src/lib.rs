@@ -173,6 +173,11 @@ pub fn watch_split() -> bool {
 pub fn dxil_survey() -> bool {
     dxilsurvey::on()
 }
+/// Whether a usable first-use profile limits the startup pipeline warmup
+/// (on by default), for the startup defaults line.
+pub fn pipeline_hot_warmup() -> bool {
+    pipeline::hot_warmup()
+}
 /// [`larp_shader::hw_f16_rtz`], for the same line.
 pub fn hw_f16_rtz() -> bool {
     larp_shader::hw_f16_rtz()

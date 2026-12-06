@@ -916,6 +916,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod profile;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -940,6 +941,23 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// Reads the title's last first-use trace before it can begin creating
+/// pipelines; only enabled when its render-phases hook was placed.
+pub fn use_pipeline_profile(build: &str) {
+    profile::start(build);
+}
+
+pub(super) fn hot_warmup() -> bool {
+    profile::on()
+}
+
+/// Reports pipeline work over the host's regular frame-report interval,
+/// since the queue length alone cannot show a synchronous title-thread
+/// compile which finishes before the next sample.
+pub(crate) fn report_work(frames: f64) {
+    make::report_work(frames);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

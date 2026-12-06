@@ -332,6 +332,50 @@ pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
 }
 
+/// The hot replay needs only a few shader containers. Read that store a
+/// record at a time rather than copying all the title's shaders into
+/// memory again; stop when they have been found or the gate has closed.
+/// Its existing format does not store the hash, so scan in file order.
+pub(super) fn containers_for(
+    wanted: &HashSet<&str>,
+    closed: &std::sync::atomic::AtomicBool,
+) -> HashMap<String, Vec<u8>> {
+    use std::io::{BufReader, Read};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut stored = HashMap::new();
+    let Some(dir) = super::blobs::dir() else { return stored };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return stored };
+    let Ok(metadata) = file.metadata() else { return stored };
+    let mut left = metadata.len().saturating_sub(SHADERS_TAG.len() as u64);
+    let mut reader = BufReader::new(file);
+    let mut tag = [0; SHADERS_TAG.len()];
+    if reader.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
+        return stored;
+    }
+    let mut buffer = Vec::new();
+    while stored.len() < wanted.len() && left >= 4 && !closed.load(Relaxed) {
+        let mut len = [0; 4];
+        if reader.read_exact(&mut len).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        left -= 4;
+        if len as u64 > left {
+            break;
+        }
+        left -= len as u64;
+        buffer.resize(len, 0);
+        if reader.read_exact(&mut buffer).is_err() {
+            break;
+        }
+        let hash = blake3::hash(&buffer).to_hex();
+        if wanted.contains(&hash[..16]) {
+            stored.insert(hash[..16].to_owned(), buffer.clone());
+        }
+    }
+    stored
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
@@ -483,4 +527,10 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+/// A first-use trace cannot be replayed if either of the stores it names
+/// has been deleted. Keep the full warmup in that case while rebuilding it.
+pub(super) fn can_replay(dir: &Path) -> bool {
+    [FILE, SHADERS_FILE].into_iter().all(|name| dir.join(name).is_file())
 }
