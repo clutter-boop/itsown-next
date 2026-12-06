@@ -4830,6 +4830,11 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if rtz && super::hw_f16_rtz() {
+            return self
+                .s
+                .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

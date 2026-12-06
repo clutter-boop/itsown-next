@@ -193,6 +193,20 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether `f16_bits(..., rtz=true)` emits hardware `dx.op.legacyF32ToF16`
+/// instead of software bit-twiddling (`LARP_HW_F16_RTZ`, on by default;
+/// `0` restores software RTZ conversion).
+pub(crate) fn hw_f16_rtz() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HW_F16_RTZ")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
