@@ -950,6 +950,15 @@ extern "system" fn present(
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
     if crate::host::late() {
+        // A write handed to the submission thread and not yet sent is not
+        // among the flights `crate::host::late_met` looks at: a wait it
+        // meets would read as unmet here and be passed so just below,
+        // ahead of the write, where the queue it was for runs what stands
+        // behind the wait without the order the wait asks for (on the
+        // other host queue, nothing then puts that write ahead of it).
+        // Everything handed is sent first, so such a wait is met behind
+        // the write's mark like any other.
+        crate::submitter::drain();
         release_held(false, Releaser::Present);
     }
     // shortcut: what a queue still holds at a present runs now, whatever
