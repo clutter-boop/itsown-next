@@ -576,14 +576,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, std::ops::Range<usize>)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -612,7 +612,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+        let first = parts.last().unwrap().1.len();
+        let pieces = earlier
             .into_iter()
             .map(|part| {
                 (
@@ -624,16 +625,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                     },
                 )
             })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
+            .chain(std::iter::once((
+                gate,
+                Detached {
+                    host,
+                    _uploads: uploads,
+                    _state: Some(state),
+                },
+            )));
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -643,9 +642,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        seen.push((this, single.then(|| (parts.len() - 1, first..parts.last().unwrap().1.len()))));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -681,14 +679,14 @@ fn taking(list: &List, host: &crate::host::HostList) {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
+    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+            order.extend(places.clone());
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -705,22 +703,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let first = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
+        let places = first..taken.len();
+        order.extend(places.clone());
         seen.push((this, places));
     }
     (taken, order)
