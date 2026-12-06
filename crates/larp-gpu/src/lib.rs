@@ -152,6 +152,29 @@ pub fn heap_pass_submit() -> bool {
 pub fn placed_texture_size() -> bool {
     texevents::placed_size_enabled()
 }
+/// Whether the driver's Reflex sleep before the game tick is given
+/// (`reflex`; on by default), for the same line.
+pub fn reflex_sleep() -> bool {
+    reflex::sleeps()
+}
+/// Whether a write-watch asking the kernel does not answer whole is asked
+/// again part by part (`watch`; on by default), for the same line.
+pub fn watch_split() -> bool {
+    watch::split_on()
+}
+/// Whether the DXIL declarations of the title's shaders are counted
+/// (`dxilsurvey`; on by default), for the same line.
+pub fn dxil_survey() -> bool {
+    dxilsurvey::on()
+}
+/// [`larp_shader::hw_f16_rtz`], for the same line.
+pub fn hw_f16_rtz() -> bool {
+    larp_shader::hw_f16_rtz()
+}
+/// [`larp_shader::skip_heap_shift`], for the same line.
+pub fn skip_heap_shift() -> bool {
+    larp_shader::skip_heap_shift()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

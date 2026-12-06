@@ -50,9 +50,12 @@ pub fn report_defaults() {
          (LARP_HEAP_PASS_SUBMIT=0), a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
          mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), placed texture allocation sizes reused {} \
-         (LARP_PLACED_TEXTURE_SIZE=0), physical pages committed when first mapped {} \
-         (LARP_XMEM_COMMIT_ON_MAP=0), the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA \
-         decoder parked while no voice is enabled {} (LARP_XMA_IDLE_DECODER=0)",
+         (LARP_PLACED_TEXTURE_SIZE=0), physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0), \
+         write-watch askings split by reservation {} (LARP_WATCH_SPLIT=0), the Reflex sleep before the game tick {} \
+         (LARP_REFLEX_SLEEP=0), hardware f16 narrowing toward zero in shaders {} (LARP_HW_F16_RTZ=0), the heap slot \
+         shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), the DXIL survey {} (LARP_DXIL_SURVEY=0), \
+         the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
+         enabled {} (LARP_XMA_IDLE_DECODER=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::upload_heap()),
@@ -60,6 +63,11 @@ pub fn report_defaults() {
         state(modules::dstorage::direct_mip_read()),
         state(larp_gpu::placed_texture_size()),
         state(modules::xmem::commit_on_map()),
+        state(larp_gpu::watch_split()),
+        state(larp_gpu::reflex_sleep()),
+        state(larp_gpu::hw_f16_rtz()),
+        state(larp_gpu::skip_heap_shift()),
+        state(larp_gpu::dxil_survey()),
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
     );
