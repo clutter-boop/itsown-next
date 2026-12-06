@@ -207,11 +207,10 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
-    /// run of the shader (arithmetic, handles, inputs, constant buffers,
-    /// resource sizes).
+    /// run of the shader (arithmetic, handles, inputs, resource sizes).
     Pure,
     /// Nothing, but the result depends on memory a store may change
-    /// (buffer and texture reads).
+    /// (buffer reads, including CBVs, and texture reads).
     Reads,
     /// Nothing, but the result depends on which lanes run the instruction
     /// (wave and quad operations).
@@ -224,12 +223,7 @@ pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
-        // A shader cannot write a constant buffer or resize a resource.
-        Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
-        {
-            Effect::Pure
-        }
+        Some(Attr::ReadOnly) if name.starts_with("getDimensions") => Effect::Pure,
         Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
         Some(Attr::ReadOnly) => Effect::Reads,
         // Declared with the attribute of calls that have effects, and have
@@ -900,6 +894,13 @@ impl Module {
         };
         let name = self.funcs[*f as usize].name.as_str();
         let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        // The CBV itself cannot be written through, but the title can bind
+        // a writable view of the same bytes. A load can see a write from
+        // an earlier iteration, so an invariant handle and offset alone
+        // do not make this load invariant.
+        if name.starts_with("cbufferLoadLegacy") {
+            return every;
+        }
         if !(name.starts_with("rawBufferLoad") || name.starts_with("bufferLoad")) {
             return false;
         }
@@ -1420,6 +1421,50 @@ impl Module {
 #[cfg(test)]
 mod licm_tests {
     use super::*;
+
+    #[test]
+    fn keeps_a_cbv_loop_bound_that_a_uav_store_can_change() {
+        use crate::emit::shader::Shader;
+
+        for writes in [false, true] {
+            let mut s = Shader::new(false);
+            let pre = s.entry;
+            let header = s.m.new_block();
+            let exit = s.m.new_block();
+            let cbv = s.root_cbv_handle(0);
+            let zero = s.m.i32(0);
+
+            if writes {
+                let uav = s.root_uav_handle(1);
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                s.op(
+                    header,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    s.t.void,
+                    140,
+                    &[uav, zero, undef, zero, undef, undef, undef, mask, align],
+                );
+                let mode = s.m.i32(1 | 2 | 8);
+                s.op(header, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            }
+
+            let row = s.op(header, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, zero]);
+            let V::Inst(load) = row else { unreachable!() };
+            let bound = s.m.extract(header, row, 0);
+            let cond = s.m.cmp(header, pred::NE, bound, zero);
+            s.m.terminate(pre, Term::Br(header));
+            s.m.terminate(header, Term::CondBr(cond, header, exit));
+            s.m.terminate(exit, Term::Ret);
+
+            s.m.optimise(REUSE | LOADS | FIXED);
+
+            let expected = if writes { header } else { pre };
+            assert!(s.m.blocks[expected].body.contains(&load), "writes={writes}");
+        }
+    }
 
     #[test]
     fn hoists_invariant_pure_and_fixed_loads_out_of_loop() {
