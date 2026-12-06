@@ -1467,6 +1467,17 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The native host's adapter and, when DXGI reports it, its user-mode
+/// driver version. Do not use the adapter LUID here: its lifetime ends
+/// at reboot, which alone does not invalidate the on-disk PSO blobs.
+pub(crate) fn native_pso_adapter() -> Option<String> {
+    let adapter = host()?.adapter.as_ref()?;
+    // SAFETY: DXGI writes the description and version of this live adapter.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok();
+    Some(format!("{:x}:{:x}:{:x}:{:x}:{driver:?}", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision))
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();

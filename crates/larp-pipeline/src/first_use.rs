@@ -24,6 +24,18 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// A trace is only replayable for the cache filled by the full gate.
+    /// Old unscoped traces cannot attest that a full warmup used these
+    /// translations or this host's PSO blobs.
+    pub fn decode_for_cache(text: &str, cache: &str) -> Option<Vec<Key>> {
+        let (stored, profile) = text.split_once('\n')?;
+        (stored == cache).then(|| Self::decode(profile)).flatten()
+    }
+
+    pub fn encode_for_cache(&self, cache: &str) -> String {
+        format!("{cache}\n{}", self.encode())
+    }
+
     /// Returns the keys in first-use order, with menu uses first. Reject
     /// incomplete samples and duplicates instead of silently warming less.
     pub fn decode(text: &str) -> Option<Vec<Key>> {
@@ -81,5 +93,18 @@ mod tests {
         assert!(Profile::decode(encoded.trim_end_matches('\n').rsplit_once('\n').unwrap().0).is_none());
         assert!(Profile::decode(&encoded.replace("quad ", "base ")).is_none());
         assert!(Profile::decode(&Profile::default().encode()).is_none());
+    }
+
+    #[test]
+    fn only_replays_a_profile_for_the_same_cache() {
+        let key = Key { base: "0123456789abcdef0123456789abcdef".to_owned(), quad: false };
+        let profile = Profile {
+            before: vec![key.clone()],
+            after: vec![Key { quad: true, ..key }],
+        };
+        let text = profile.encode_for_cache("warm-cache-a");
+        assert_eq!(Profile::decode_for_cache(&text, "warm-cache-a"), Profile::decode(&profile.encode()));
+        assert!(Profile::decode_for_cache(&text, "warm-cache-b").is_none());
+        assert!(Profile::decode_for_cache(&profile.encode(), "warm-cache-a").is_none());
     }
 }

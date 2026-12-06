@@ -898,6 +898,7 @@ fn listed() {
     super::report_translation_build();
     HOLD.store(true, Ordering::Relaxed);
     warm_started();
+    profile::prepare();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -947,6 +948,7 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        FULL_HISTORY_SCANNED.store(true, Ordering::Release);
         LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
@@ -1028,6 +1030,7 @@ fn replay_inputs(
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+static FULL_HISTORY_SCANNED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1155,7 +1158,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
-    if validating_hot() {
+    if profile::collecting() {
         LISTED.call_once(listed);
     }
     feeder();
@@ -1165,7 +1168,7 @@ pub fn wait_until_all_made() {
             if let Some(reason) = close_hot(hot) {
                 break reason;
             }
-        } else if (hot_replayable() != Some(false) || LISTED_QUEUED.load(Ordering::Acquire))
+        } else if (!profile::collecting() || LISTED_QUEUED.load(Ordering::Acquire))
             && WAITING.load(Ordering::Relaxed) == 0
         {
             break "full_queue_finished";
@@ -1176,6 +1179,9 @@ pub fn wait_until_all_made() {
     let _ = PLAYING_SINCE.set(Instant::now());
     profile::phases_done();
     if profile::hot().is_none() {
+        if FULL_HISTORY_SCANNED.load(Ordering::Acquire) {
+            profile::full_gate_done(false);
+        }
         tracing::info!(
             queued_at_its_start = waiting,
             ms = began.elapsed().as_millis() as u64,
@@ -1238,6 +1244,9 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && listed_queued && since.elapsed() >= HOLD_EMPTY {
+                    if FULL_HISTORY_SCANNED.load(Ordering::Acquire) {
+                        profile::full_gate_done(true);
+                    }
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                     warm_summary("menu", "full_queue_finished", warm_started().elapsed());
