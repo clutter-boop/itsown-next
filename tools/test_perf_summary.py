@@ -110,6 +110,24 @@ class PerfSummaryTests(unittest.TestCase):
         ])
         self.assertIn("peak 1,000/1,100 MB", rows["Card memory / budget"])
 
+    def test_average_fps_counts_single_interval_windows_between_gap_reports(self):
+        trace = "2026-12-06T17:02:{:02d}.000000Z INFO larp_gpu::host: "
+        gap = (
+            "times between presents over 149 frames: shortest 0.7 ms, median 33.1, "
+            "95th percentile 34.0, 99th 40.0, longest 80.0;"
+        )
+        fps = "0.2 fps, 5000.0 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB;"
+        rows = summarize([
+            trace.format(10) + gap,
+            trace.format(10) + fps,
+            trace.format(15) + fps,
+            trace.format(20) + gap,
+            trace.format(20) + fps,
+            trace.format(25) + fps,
+        ])
+        self.assertEqual(rows["Average FPS"], "15.00 between first and last present reports")
+        self.assertEqual(rows["Frames reported"], "298 present intervals in 2 windows")
+
 
 if __name__ == "__main__":
     unittest.main()

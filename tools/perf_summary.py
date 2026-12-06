@@ -24,6 +24,7 @@ PRESENTS = re.compile(
     rf"times between presents over (\d+) frames: shortest {NUMBER} ms, "
     rf"median {NUMBER}, 95th percentile {NUMBER}, 99th {NUMBER}, longest {NUMBER};"
 )
+FRAME_REPORT = re.compile(rf"^{NUMBER} fps, {NUMBER} ms/frame \({NUMBER} ms preparing: copies ")
 COMMIT = re.compile(r"(\d+) MB committed of a limit of (\d+) MB")
 CARD_MEMORY = re.compile(
     r"(?:the card, for this process: |the card's own memory in use )(\d+)"
@@ -65,6 +66,8 @@ def memory_summary(samples):
 
 def summarize(lines):
     dates, present_dates, presents = [], [], []
+    has_interval_report = False
+    single_intervals = single_intervals_since_last = 0
     commit, card, slow_commit, slow_free = [], [], [], []
     slow_buckets, card_work = Counter(), Counter()
     slow_lines = slow_suppressed = slow_max = card_frames = 0
@@ -91,6 +94,14 @@ def summarize(lines):
             frames, *values = match.groups()
             presents.append((int(frames), *map(float, values)))
             present_dates.append(timestamp)
+            has_interval_report = True
+            single_intervals += single_intervals_since_last
+            single_intervals_since_last = 0
+        elif FRAME_REPORT.match(msg):
+            # The meter prints quantiles only for windows with at least two intervals.
+            if presents and not has_interval_report:
+                single_intervals_since_last += 1
+            has_interval_report = False
         elif match := SLOW.match(msg):
             _, ms, buckets, pc, more, longest = match.groups()
             if int(ms) >= 100:
@@ -154,7 +165,7 @@ def summarize(lines):
     if len(present_dates) > 1 and all(present_dates):
         seconds = (present_dates[-1] - present_dates[0]).total_seconds()
         if seconds > 0:
-            fps = (frames - presents[0][0]) / seconds
+            fps = (frames - presents[0][0] + single_intervals) / seconds
             rows["Average FPS"] = f"{fps:.2f} between first and last present reports"
     rows["Present gaps (ms)"] = rows["Windows with gap >100 ms"] = rows["Worst present gaps"] = rows["1% low"] = MISSING
     if presents:
