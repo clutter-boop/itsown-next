@@ -6,7 +6,7 @@
 //! than on every known permutation.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -132,6 +132,13 @@ pub(super) fn collecting() -> bool {
     SESSION.get().is_some()
 }
 
+/// Capture runs warm a different blob directory. Keep their proof
+/// separate so a capture cannot force the next ordinary run to warm again.
+fn profile_path(shaders: &Path, build: &str, capturing: bool) -> PathBuf {
+    let suffix = if capturing { "-pix" } else { "" };
+    shaders.join(format!("first-use-{build}{suffix}.txt"))
+}
+
 /// The first creation starts the feeder after the host's shader limits
 /// are known. A prior trace counts only if a full gate already filled
 /// this translation cache; a codegen upgrade must not move cold work
@@ -148,7 +155,7 @@ pub(super) fn prepare() {
     // that per-shader key bit (`emit::differs_by_diagnostics`).
     let counted_sites = larp_shader::emit::sites::counted();
     let identity = format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host());
-    let path = shaders.join(format!("first-use-{}.txt", s.build));
+    let path = profile_path(shaders, &s.build, crate::pix::capturing());
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
             .and_then(|text| Profile::decode_for_cache(&text, &identity)).and_then(Hot::new)
@@ -221,6 +228,17 @@ pub(super) fn waiting() -> bool {
             && (super::make::hot_replayable() == Some(true)
                 || (s.full_menu_done.load(Relaxed) && s.full_render_done.load(Relaxed)))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn capture_and_normal_profiles_have_different_paths() {
+    let shaders = Path::new("shaders");
+    let normal = profile_path(shaders, "title", false);
+    let capture = profile_path(shaders, "title", true);
+    assert_eq!(normal, shaders.join("first-use-title.txt"));
+    assert_ne!(normal, capture);
+    assert_ne!(normal.with_extension("tmp"), capture.with_extension("tmp"));
 }
 
 #[cfg(test)]
