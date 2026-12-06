@@ -136,9 +136,12 @@ pub(super) fn collecting() -> bool {
 
 /// Capture runs warm a different blob directory. Keep their proof
 /// separate so a capture cannot force the next ordinary run to warm again.
-fn profile_path(shaders: &Path, build: &str, capturing: bool) -> PathBuf {
-    let suffix = if capturing { "-pix" } else { "" };
-    shaders.join(format!("first-use-{build}{suffix}.txt"))
+/// Likewise, a profile for counted ray sites must not replace the one
+/// for release translations, even though most shaders share entries.
+fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: bool) -> PathBuf {
+    let capture = if capturing { "-pix" } else { "" };
+    let diagnostics = if counted_sites { "-diagnostics" } else { "" };
+    shaders.join(format!("first-use-{build}{capture}{diagnostics}.txt"))
 }
 
 /// The first creation starts the feeder after the host's shader limits
@@ -157,7 +160,7 @@ pub(super) fn prepare() {
     // that per-shader key bit (`emit::differs_by_diagnostics`).
     let counted_sites = larp_shader::emit::sites::counted();
     let identity = format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host());
-    let path = profile_path(shaders, &s.build, crate::pix::capturing());
+    let path = profile_path(shaders, &s.build, crate::pix::capturing(), counted_sites);
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
             .and_then(|text| Profile::decode_for_cache(&text, &identity)).and_then(Hot::new)
@@ -234,13 +237,14 @@ pub(super) fn waiting() -> bool {
 
 #[cfg(test)]
 #[test]
-fn capture_and_normal_profiles_have_different_paths() {
+fn capture_and_diagnostics_profiles_have_different_paths() {
     let shaders = Path::new("shaders");
-    let normal = profile_path(shaders, "title", false);
-    let capture = profile_path(shaders, "title", true);
-    assert_eq!(normal, shaders.join("first-use-title.txt"));
-    assert_ne!(normal, capture);
-    assert_ne!(normal.with_extension("tmp"), capture.with_extension("tmp"));
+    let paths = [(false, false), (true, false), (false, true), (true, true)]
+        .map(|(capturing, counted_sites)| profile_path(shaders, "title", capturing, counted_sites));
+    assert_eq!(paths[0], shaders.join("first-use-title.txt"));
+    assert_eq!(paths.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+    assert_eq!(paths.map(|path| path.with_extension("tmp")).into_iter()
+        .collect::<std::collections::BTreeSet<_>>().len(), 4);
 }
 
 #[cfg(test)]
