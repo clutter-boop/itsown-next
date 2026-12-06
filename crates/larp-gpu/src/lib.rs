@@ -136,6 +136,16 @@ pub use titleviews::title_memory_view;
 pub fn submission_thread() -> bool {
     submitter::on()
 }
+/// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
+/// on by default on x86-64), for the same line.
+pub fn upload_heap() -> bool {
+    heapfeed::upload_requested()
+}
+/// Whether the heap pass runs on the submission thread (on by default,
+/// with it), for the same line.
+pub fn heap_pass_submit() -> bool {
+    draw::heap_pass_on_submit()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

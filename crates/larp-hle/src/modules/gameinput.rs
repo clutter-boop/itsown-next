@@ -817,7 +817,7 @@ impl State {
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
-fn park_idle_rumble() -> bool {
+pub fn park_idle_rumble() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_GAMEINPUT_IDLE_RUMBLE").is_none_or(|value| value != "0");

@@ -46,11 +46,20 @@ pub use larp_gpu::descriptor::view_slot_freed;
 pub fn report_defaults() {
     let state = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
-        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), zlib requests kept in the DirectStorage \
-         store {} (LARP_DSTORAGE_CACHE_ZLIB=0), physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0)",
+        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), the heap pass on it {} \
+         (LARP_HEAP_PASS_SUBMIT=0), a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
+         requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
+         mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), physical pages committed when first mapped {} \
+         (LARP_XMEM_COMMIT_ON_MAP=0), the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA \
+         decoder parked while no voice is enabled {} (LARP_XMA_IDLE_DECODER=0)",
         state(larp_gpu::submission_thread()),
+        state(larp_gpu::heap_pass_submit()),
+        state(larp_gpu::upload_heap()),
         state(modules::dstorage::zlib_kept()),
+        state(modules::dstorage::direct_mip_read()),
         state(modules::xmem::commit_on_map()),
+        state(modules::gameinput::park_idle_rumble()),
+        state(modules::audio::park_idle_decoder()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;
