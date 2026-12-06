@@ -459,7 +459,8 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
 }
 
 /// Whether a request with zlib and no BCPack is served and kept here too
-/// (`LARP_DSTORAGE_CACHE_ZLIB=1`; off by default): one whose decoded size
+/// (on by default; `LARP_DSTORAGE_CACHE_ZLIB=0` turns it off, [`zlib_on`]):
+/// one whose decoded size
 /// is at least [`ZLIB_LEAST`]. Such a request is inflated at every read
 /// otherwise, on the storage workers that share the processors with the
 /// title's threads; a hit is a read of the store and a copy. It costs disk
@@ -467,18 +468,26 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
 /// counts them, `LARP_DSTORAGE_CACHE_GB`), and smaller requests cost more
 /// to look up than to inflate.
 fn zlib_kept(request: &Request) -> bool {
+    zlib_on() && u64::from(request.destination_size) >= ZLIB_LEAST
+}
+
+/// Whether [`zlib_kept`] keeps zlib requests at all: unless
+/// `LARP_DSTORAGE_CACHE_ZLIB=0`; any other value, or none, leaves it on.
+/// The `=0` is the escape hatch for a disk short of room or a store that
+/// serves wrong bytes.
+pub(super) fn zlib_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DSTORAGE_CACHE_ZLIB").is_ok_and(|v| v.trim() == "1");
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DSTORAGE_CACHE_ZLIB").is_ok_and(|v| v.trim() == "0");
         if on {
             tracing::info!(
-                "dstorage: zlib requests of {} KiB or more are kept in the decoded-result store too",
+                "dstorage: zlib requests of {} KiB or more are kept in the decoded-result store too (on by default; \
+                 LARP_DSTORAGE_CACHE_ZLIB=0 turns it off)",
                 ZLIB_LEAST >> 10
             );
         }
         on
-    });
-    on && u64::from(request.destination_size) >= ZLIB_LEAST
+    })
 }
 
 /// The least decoded size of a zlib request [`zlib_kept`] keeps.

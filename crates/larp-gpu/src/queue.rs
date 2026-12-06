@@ -456,14 +456,25 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         // Behind the runs released before it, which may be
-                        // with the submission thread.
-                        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        // with the submission thread. Run here, the fence
+                        // is only set: this pass holds the lock a release
+                        // takes, and looks at the queues again since it
+                        // moved something. Run later on the submission
+                        // thread, this pass may be over by then, so a queue
+                        // that waits for the fence is looked at again there
+                        // (`crate::fence::signal`); nothing that holds the
+                        // lock waits for that thread.
+                        let signal = move |release: bool| {
                             if !crate::host::late_signal(fence, value) {
-                                crate::fence::set(fence as This, value);
+                                if release {
+                                    let _ = crate::fence::signal(fence as This, value);
+                                } else {
+                                    crate::fence::set(fence as This, value);
+                                }
                             }
-                        });
-                        if let Some(job) = crate::submitter::behind_handed(job) {
-                            job();
+                        };
+                        if crate::submitter::behind_handed(Box::new(move || signal(true))).is_some() {
+                            signal(false);
                         }
                     }
                 }
@@ -953,6 +964,15 @@ extern "system" fn present(
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
     if crate::host::late() {
+        // A write handed to the submission thread and not yet sent is not
+        // among the flights `crate::host::late_met` looks at: a wait it
+        // meets would read as unmet here and be passed so just below,
+        // ahead of the write, where the queue it was for runs what stands
+        // behind the wait without the order the wait asks for (on the
+        // other host queue, nothing then puts that write ahead of it).
+        // Everything handed is sent first, so such a wait is met behind
+        // the write's mark like any other.
+        crate::submitter::drain();
         release_held(false, Releaser::Present);
     }
     // shortcut: what a queue still holds at a present runs now, whatever

@@ -5174,7 +5174,15 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    // Not `settle_now`: this runs inside a pass of `crate::queue::release_held`,
+    // with its lock held, and the submission thread may be at a queue's
+    // signal that takes that lock (`crate::fence::signal`, when what it was
+    // behind has landed): a drain here would wait for it while it waits
+    // for us. What was handed and not yet sent is left out; a wait only it
+    // meets stays held, and is looked at again once it lands (the helper
+    // after a landing, the value watcher). The present drains before its
+    // passes, outside the lock.
+    settle_sent(WHY_VALUE);
     wait.met().then_some([0; 2])
 }
 
@@ -5186,6 +5194,15 @@ pub(crate) fn settle_now(why: usize) {
     }
     // What the submission thread was handed is in the air too.
     crate::submitter::drain();
+    settle_sent(why);
+}
+
+/// [`settle_now`] without waiting for the submission thread: the flights
+/// already sent, not what it still holds.
+fn settle_sent(why: usize) {
+    if !late() {
+        return;
+    }
     let Some(host) = host() else {
         return;
     };

@@ -466,6 +466,13 @@ pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
 
+/// Whether zlib requests are kept in the decoded-result store too (on by
+/// default; `LARP_DSTORAGE_CACHE_ZLIB=0` turns it off), for the startup
+/// line of the defaults in effect.
+pub fn zlib_kept() -> bool {
+    store::zlib_on()
+}
+
 /// Requests waiting for a worker and running, over every queue.
 #[cfg(feature = "diagnostics")]
 fn depth_now() -> (usize, usize) {
