@@ -5458,7 +5458,7 @@ fn relay_hand_back(back: &[Declared]) {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
-fn late_line(frames: f64) {
+fn late_line(frames: f64, r: [f64; 5]) {
     if !late() {
         return;
     }
@@ -5489,7 +5489,6 @@ fn late_line(frames: f64) {
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
         tracing::debug!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
              waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
@@ -12297,7 +12296,7 @@ impl Meter {
                 r[7],
             );
         }
-        late_line(frames);
+        late_line(frames, crate::queue::lock_report(frames));
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
