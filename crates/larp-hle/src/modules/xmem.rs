@@ -485,6 +485,11 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if !self.4 {
+            let n = self.2 / PAGE;
+            let committed = (0..n).filter(|&i| self.1[i / 64].load(std::sync::atomic::Ordering::Relaxed) >> (i % 64) & 1 != 0).count();
+            larp_gpu::title_physical_pages(-(self.2 as i64), -((committed * PAGE) as i64));
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -662,9 +667,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let on_map = !pool && commit_on_map();
+    let mut handle = if pool || on_map { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !pool && !on_map && !handle.is_null();
+    if !whole && !pool && !on_map {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -688,6 +694,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    if !pool {
+        larp_gpu::title_physical_pages(size as i64, if whole { size as i64 } else { 0 });
+    }
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -698,6 +707,46 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(number) };
     }
     1
+}
+
+/// `LARP_XMEM_COMMIT_ON_MAP=1`: every allocation of physical pages is a
+/// reserved section whose pages are committed when a view first shows them
+/// ([`commit`]), as the alias pool's are never and as the fallback for a
+/// section that cannot be committed whole already does; off, a section is
+/// committed whole when the title allocates it.
+///
+/// Why: a pagefile-backed section committed whole is charged to the
+/// system's commit for every byte at once, whether the title ever maps the
+/// page or not, and the charge stays until the last of its pages is freed
+/// and the last view of it goes. The title allocates in large blocks (6.1
+/// GiB at a time) and maps them over its reservations as it uses them, so
+/// what it has allocated and not yet mapped (or freed while a neighbour
+/// keeps the section alive) holds commit for nothing. In the city one run's
+/// system commit stood near its limit and the pagefile grew three times
+/// while the process held 13-15 GB in physical memory; a section's commit
+/// is not in the process's private bytes, so the memory line could not say
+/// how much of the gap was these sections until it counted them ("the
+/// title's physical pages: N allocated, M of them committed").
+///
+/// What it costs: the first mapping of each page commits it, one
+/// `VirtualAlloc` per new view while it holds the mapping table (pages
+/// already committed are skipped by their bits, so only first mappings pay).
+/// A commit refused then (the system's commit at its limit) fails that
+/// mapping call where today the title's allocation would have failed at
+/// start; `commit` says so with the system's figures. Nothing is
+/// decommitted: a mapped section's pages cannot be given back through a
+/// view, so this saves the pages never mapped, not those mapped once.
+fn commit_on_map() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_XMEM_COMMIT_ON_MAP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "LARP_XMEM_COMMIT_ON_MAP=1: physical pages are reserved sections, each page committed when it is first mapped"
+            );
+        }
+        on
+    })
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -1209,9 +1258,10 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
-        }
+        // Counted once per page: two views committing the same page at
+        // once both commit it, and only the one that sets its bit counts it.
+        let fresh = pages.filter(|&i| committed[i / 64].fetch_or(1 << (i % 64), Release) >> (i % 64) & 1 == 0).count();
+        larp_gpu::title_physical_pages(0, (fresh * PAGE) as i64);
         return true;
     }
     let error = std::io::Error::last_os_error();
