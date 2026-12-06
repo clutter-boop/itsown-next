@@ -152,6 +152,12 @@ pub fn heap_pass_submit() -> bool {
 pub fn placed_texture_size() -> bool {
     texevents::placed_size_enabled()
 }
+/// Whether the current staging arena is used again from its start once
+/// the card has finished with it, before a new one is made (`staging`; on
+/// by default), for the same line.
+pub fn staging_reuse_current() -> bool {
+    staging::reuse_current()
+}
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
 pub fn reflex_sleep() -> bool {

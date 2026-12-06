@@ -35,14 +35,9 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 
-fn reuse_current() -> bool {
+pub(crate) fn reuse_current() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_STAGING_REUSE_CURRENT").is_ok_and(|v| v.trim() == "0"))
-}
-
-pub(crate) fn log_default() {
-    let state = if reuse_current() { "on" } else { "off" };
-    tracing::info!("defaults: reuse the completed current staging arena {state} (LARP_STAGING_REUSE_CURRENT=0 turns it off)");
 }
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the

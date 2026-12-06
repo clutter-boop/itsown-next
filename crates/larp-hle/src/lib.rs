@@ -50,7 +50,8 @@ pub fn report_defaults() {
          (LARP_HEAP_PASS_SUBMIT=0), a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
          mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), placed texture allocation sizes reused {} \
-         (LARP_PLACED_TEXTURE_SIZE=0), physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0), \
+         (LARP_PLACED_TEXTURE_SIZE=0), the completed current staging arena reused {} (LARP_STAGING_REUSE_CURRENT=0), \
+         physical pages committed when first mapped {} (LARP_XMEM_COMMIT_ON_MAP=0), \
          write-watch askings split by reservation {} (LARP_WATCH_SPLIT=0), the Reflex sleep before the game tick {} \
          (LARP_REFLEX_SLEEP=0), hardware f16 narrowing toward zero in shaders {} (LARP_HW_F16_RTZ=0), the heap slot \
          shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), the DXIL survey {} (LARP_DXIL_SURVEY=0), \
@@ -62,6 +63,7 @@ pub fn report_defaults() {
         state(modules::dstorage::zlib_kept()),
         state(modules::dstorage::direct_mip_read()),
         state(larp_gpu::placed_texture_size()),
+        state(larp_gpu::staging_reuse_current()),
         state(modules::xmem::commit_on_map()),
         state(larp_gpu::watch_split()),
         state(larp_gpu::reflex_sleep()),
