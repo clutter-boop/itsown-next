@@ -24,6 +24,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -32,6 +34,16 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+
+fn reuse_current() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_STAGING_REUSE_CURRENT").is_ok_and(|v| v.trim() == "0"))
+}
+
+pub(crate) fn log_default() {
+    let state = if reuse_current() { "on" } else { "off" };
+    tracing::info!("defaults: reuse the completed current staging arena {state} (LARP_STAGING_REUSE_CURRENT=0 turns it off)");
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -58,6 +70,21 @@ struct Arena {
     sent_in: u64,
 }
 
+impl Arena {
+    fn available(&self, finished: u64) -> bool {
+        self.waiting == 0 && self.sent_in <= finished
+    }
+}
+
+/// Choose another idle arena first as before; only restart the current one
+/// when it would otherwise take a new arena. Its end is not a reason to
+/// keep it out of use if every queued piece has been sent and read.
+fn reusable(len: usize, current: Option<usize>, allow_current: bool, available: impl Fn(usize) -> bool) -> Option<usize> {
+    (0..len)
+        .find(|&i| Some(i) != current && available(i))
+        .or_else(|| current.filter(|&i| allow_current && available(i)))
+}
+
 /// A user's arenas.
 pub(crate) struct Staging {
     arenas: Vec<Arena>,
@@ -67,6 +94,7 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    reused_current: u64,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -78,7 +106,16 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, reused_current: 0 }
+    }
+
+    /// Active (queued or still in use), idle, and the high-water count.
+    /// Arenas are never removed, so the count now is also the high water.
+    pub(crate) fn figures(&self) -> [u64; 4] {
+        let finished = crate::host::finished();
+        let idle = self.arenas.iter().filter(|a| a.available(finished)).count() as u64;
+        let high = self.arenas.len() as u64;
+        [high - idle, idle, high, self.reused_current]
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -94,15 +131,11 @@ impl Staging {
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             let finished = crate::host::finished();
-            let current = self.current;
-            let free = self
-                .arenas
-                .iter()
-                .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+            let free = reusable(self.arenas.len(), self.current, reuse_current(), |i| self.arenas[i].available(finished));
             let Some(i) = free else {
                 return Err(want(false));
             };
+            self.reused_current += u64::from(Some(i) == self.current);
             self.arenas[i].used = 0;
             self.current = Some(i);
         }
@@ -170,6 +203,20 @@ impl Staging {
             a.waiting = a.waiting.saturating_sub(1);
             a.sent_in = a.sent_in.max(number);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reusable;
+
+    #[test]
+    fn only_restarts_the_current_arena_if_enabled_idle_and_no_other_is_free() {
+        assert_eq!(reusable(2, Some(0), true, |_| true), Some(1));
+        assert_eq!(reusable(2, Some(0), true, |i| i == 0), Some(0));
+        assert_eq!(reusable(2, Some(0), false, |i| i == 0), None);
+        assert_eq!(reusable(2, Some(0), true, |_| false), None);
+        assert_eq!(reusable(0, None, true, |_| panic!("no arenas")), None);
     }
 }
 

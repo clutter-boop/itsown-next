@@ -438,6 +438,17 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             .join(", ")
     };
     let card = a.total(Place::Card);
+    let staging = [
+        ("buffer objects and taken buffers", crate::shadow::staging_figures()),
+        ("the fed graphics heap", crate::heapfeed::staging_figures()),
+    ]
+    .map(|(name, figures)| match figures {
+        Some([active, idle, high, reused]) => format!(
+            "; staging for {name}: {active} active, {idle} idle, {high} high-water arenas, {reused} current arena reuses since the start"
+        ),
+        None => format!("; staging for {name}: busy"),
+    })
+    .concat();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
@@ -455,7 +466,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::info!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}; host \
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}{staging}; {}{}{}{}; host \
          pipelines made or loaded since the start: {} (their memory is the driver's, outside the pools above){}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
