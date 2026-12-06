@@ -423,7 +423,7 @@ pub fn tick_begin() {
 /// capture had the sleep at 13 ms a frame on average). With frame
 /// generation Streamline still has its markers; whether its pacing holds
 /// up without the sleep is what such a run shows.
-fn sleeps() -> bool {
+pub(crate) fn sleeps() -> bool {
     static SLEEPS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SLEEPS_ON.get_or_init(|| {
         let on = std::env::var_os("LARP_REFLEX_SLEEP").is_none_or(|v| v != "0");

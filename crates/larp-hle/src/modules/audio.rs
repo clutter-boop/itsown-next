@@ -856,7 +856,7 @@ fn decoder_priority() {
     }
 }
 
-fn park_idle_decoder() -> bool {
+pub fn park_idle_decoder() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_XMA_IDLE_DECODER").is_none_or(|value| value != "0");
