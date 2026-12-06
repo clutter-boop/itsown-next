@@ -181,6 +181,14 @@ pub fn hw_f16_rtz() -> bool {
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()
 }
+/// [`larp_shader::fold_clamps`], for the same line.
+pub fn fold_clamps() -> bool {
+    larp_shader::fold_clamps()
+}
+/// [`larp_shader::vector_raw_loads`], for the same line.
+pub fn vector_raw_loads() -> bool {
+    larp_shader::vector_raw_loads()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
