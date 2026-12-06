@@ -7997,6 +7997,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let c = self.cur;
             let step = if super::vector_raw_loads() { 4 } else { 1 };
             let mut k = 0;
             while k < count {
@@ -8374,10 +8375,12 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -9250,7 +9253,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert(key, v);
+                self.shifts.insert((self.cur, *load, *first), v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -9271,8 +9274,15 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        if !super::skip_heap_shift() {
+            let shift = self.shift_at(index);
+            return self.s.m.select(self.cur, in_heap, offset, shift);
+        }
+        let t = self.s.m.bool(true);
+        let not_in_heap = self.s.m.bin(self.cur, Bin::Xor, in_heap, t);
+        let at = self.begin_guarded(Some(not_in_heap));
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        self.end_guarded(at, &[(shift, offset)])[0]
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -13314,6 +13324,7 @@ impl<'a> Lower<'a> {
         {
             off = self.shifted(off, shift);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
