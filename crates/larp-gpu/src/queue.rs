@@ -453,14 +453,25 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         // Behind the runs released before it, which may be
-                        // with the submission thread.
-                        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        // with the submission thread. Run here, the fence
+                        // is only set: this pass holds the lock a release
+                        // takes, and looks at the queues again since it
+                        // moved something. Run later on the submission
+                        // thread, this pass may be over by then, so a queue
+                        // that waits for the fence is looked at again there
+                        // (`crate::fence::signal`); nothing that holds the
+                        // lock waits for that thread.
+                        let signal = move |release: bool| {
                             if !crate::host::late_signal(fence, value) {
-                                crate::fence::set(fence as This, value);
+                                if release {
+                                    let _ = crate::fence::signal(fence as This, value);
+                                } else {
+                                    crate::fence::set(fence as This, value);
+                                }
                             }
-                        });
-                        if let Some(job) = crate::submitter::behind_handed(job) {
-                            job();
+                        };
+                        if crate::submitter::behind_handed(Box::new(move || signal(true))).is_some() {
+                            signal(false);
                         }
                     }
                 }
