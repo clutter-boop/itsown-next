@@ -226,7 +226,7 @@ struct Feed {
     staging: Staging,
     /// Latest submission allowed to send work using the heap. Taken under
     /// this lock before it sends anything ([`begin_submission`]).
-    last_submission: u64,
+    gate: gate::Gate,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -247,7 +247,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    last_submission: 0,
+    gate: gate::Gate::new(),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -290,12 +290,19 @@ static MAPPED: AtomicBool = AtomicBool::new(false);
 /// mapped heap (not including its first fill).
 static MAPPED_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether to try GPU upload heaps for the feed and track submissions
+/// from the start, before the first fill can publish a mapping.
+pub(crate) fn upload_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_arch = "x86_64") && std::env::var_os("LARP_UPLOAD_HEAP").is_some_and(|v| v == "1"))
+}
+
 /// Marks a submission that can access the mapped heap, before it sends
 /// any work. With the feed's lock this also puts the submission behind
 /// the CPU writes already made, even when there are no copies queued.
 pub(crate) fn begin_submission(number: u64) {
-    if MAPPED.load(Ordering::Acquire) {
-        feed().last_submission = number;
+    if upload_requested() {
+        feed().gate.begin_submission(number);
     }
 }
 
@@ -371,7 +378,7 @@ impl Feed {
         let len = (to - from) as u64;
         let mapped = self.heap.as_ref().and_then(|heap| heap.mapped);
         if let Some(data) = mapped
-            && gate::may_write(self.last_submission, crate::host::finished(), !self.queued.is_empty())
+            && self.gate.may_write(crate::host::finished(), !self.queued.is_empty())
         {
             self.take_into(start, from, to, (data + (from - start)) as *mut u8);
             MAPPED_BYTES[0].fetch_add(len, Ordering::Relaxed);
@@ -430,10 +437,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<usize>) -> bool {
             // No recorded list can name the buffer before it is published.
             feed.take_into(start, start, end, data as *mut u8);
             publish_mapped();
-            // A submission in preparation can have missed MAPPED before
-            // the heap was published; conservatively include it too.
             MAPPED.store(true, Ordering::Release);
-            feed.last_submission = crate::host::started();
         } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {

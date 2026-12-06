@@ -2009,7 +2009,7 @@ impl Shadow {
         let host = host()?;
         let pool = crate::hostmem::Pool::FedHeap;
         let mut mapped = None;
-        if cfg!(target_arch = "x86_64") && std::env::var_os("LARP_UPLOAD_HEAP").is_some_and(|v| v == "1") {
+        if crate::heapfeed::upload_requested() {
             if !host.gpu_upload_heap_supported() {
                 tracing::info!("LARP_UPLOAD_HEAP=1: GPUUploadHeapSupported is unavailable; the fed graphics heap uses the copy queue");
             } else {
