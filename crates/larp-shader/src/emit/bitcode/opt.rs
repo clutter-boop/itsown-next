@@ -245,6 +245,8 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        } else if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+            self.drop_unused_functions();
         }
     }
 
@@ -1331,5 +1333,28 @@ mod clamp_fold_tests {
             })
             .collect();
         assert_eq!(binary_calls.len(), 1);
+    }
+
+    #[test]
+    fn fold_without_dead_drops_unused_binary_decl() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let ft_bin = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ft_sink = m.func_ty(void, vec![i32t]);
+        let f_bin = m.function("dx.op.binary.i32", ft_bin, Some(Attr::ReadNone), false);
+        let f_sink = m.function("dx.op.rawBufferStore.i32", ft_sink, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_umin = m.i32(40);
+        let c16 = m.i32(16);
+        let c200 = m.i32(200);
+        let k_folded = m.call(b, f_bin, vec![op_umin, c16, c200]);
+        m.call(b, f_sink, vec![k_folded]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD);
+
+        assert!(!m.funcs.iter().any(|f| f.name == "dx.op.binary.i32"));
     }
 }
