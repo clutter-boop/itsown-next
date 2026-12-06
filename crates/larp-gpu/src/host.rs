@@ -5151,6 +5151,8 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    // What the submission thread was handed is in the air too.
+    crate::submitter::drain();
     let Some(host) = host() else {
         return;
     };
@@ -8033,6 +8035,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // Behind what the submission thread was handed.
+        crate::submitter::drain();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -8395,6 +8399,27 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        // With the submission thread on, there, behind what it was handed
+        // before (`crate::submitter`).
+        if crate::submitter::on() && !crate::submitter::here() {
+            let moved = crate::submitter::Moved((lists, order));
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let moved = moved;
+                let (lists, order) = moved.0;
+                if let Some(host) = host() {
+                    host.execute_late_now(lists, order, queue, after);
+                }
+            });
+            if let Some(job) = crate::submitter::send(job) {
+                job();
+            }
+            return;
+        }
+        self.execute_late_now(lists, order, queue, after);
+    }
+
+    /// [`Host::execute_late`] on this thread.
+    fn execute_late_now(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -12407,6 +12432,9 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The present's copy goes behind every submission of the frame
+        // (`crate::submitter`; the title's present drained it already).
+        crate::submitter::drain();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };

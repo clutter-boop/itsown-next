@@ -1,0 +1,180 @@
+//! The submission thread (`LARP_SUBMIT_THREAD=1`; off by default): the
+//! title's submissions prepared and sent to the card on a thread of the
+//! layer's, in the order they were made, instead of inside the title's
+//! `ExecuteCommandLists` (design: `docs/design/async-submit.md`).
+//!
+//! With submissions sent ahead (`crate::host::late`) the title's call does
+//! not wait for the card, but it prepared the submission itself: the
+//! write-watch asking, each list's deferred fills and refreshes, the
+//! uploads and copies ahead of the lists, the card copy plan, the host's
+//! `ExecuteCommandLists` (`Host::execute_late`): 5 to 15 ms a frame in
+//! the city, on the thread the title's render thread waits for. That path
+//! already runs off the title's threads where a held queue is released
+//! (`crate::queue::release_held`); here every call of it goes to one thread
+//! ([`send`]), in the order of the calls.
+//!
+//! What must see those submissions as sent waits for the thread to have
+//! sent everything handed to it so far ([`drain`]):
+//! - a queue's signal of a fence while submissions are handed and not sent
+//!   is handed too, behind them (`crate::queue`'s `signal`);
+//! - a settle (`crate::host::settle_now`: a fence the title blocks on, a
+//!   memory value a queue waits for, a resize), before it looks at the
+//!   flights in the air;
+//! - the title's present, after it has run what the queues hold and before
+//!   it presents: so nothing is handed across a frame.
+//!
+//! The thread itself never waits for itself: a drain or a send on it runs
+//! at once. It takes no lock of its own while it runs a submission.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, OnceLock};
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Line {
+    jobs: VecDeque<Job>,
+    /// A job is being run.
+    busy: bool,
+    /// The thread could not be started, or stopped: everything runs where
+    /// it is asked.
+    dead: bool,
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line { jobs: VecDeque::new(), busy: false, dead: false });
+/// A job was handed.
+static HANDED: Condvar = Condvar::new();
+/// The line is empty and nothing runs.
+static EMPTIED: Condvar = Condvar::new();
+
+thread_local! {
+    /// Whether this is the submission thread.
+    static HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Moves what is not `Send` by its type but is handed whole to the one
+/// thread that uses it next (detached host lists: their D3D12 objects are
+/// free-threaded, and nothing else holds them).
+pub(crate) struct Moved<T>(pub(crate) T);
+// SAFETY: see above; the value is used by one thread at a time.
+unsafe impl<T> Send for Moved<T> {}
+
+/// Whether the submission thread is on (`LARP_SUBMIT_THREAD=1`), with
+/// submissions sent ahead.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SUBMIT_THREAD").is_ok_and(|v| v.trim() == "1") && crate::host::late();
+        if on {
+            tracing::info!(
+                "submissions: prepared and sent on the layer's submission thread, in order (LARP_SUBMIT_THREAD=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether this thread is the submission thread.
+pub(crate) fn here() -> bool {
+    HERE.get()
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Line> {
+    LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn started() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("larp-submit".into()).spawn(|| {
+            crate::host::frame_thread();
+            HERE.set(true);
+            larp_tracy::title_thread_name("layer: submits");
+            run();
+        });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("submissions: no submission thread ({e}); submitted where the title asks");
+                lock().dead = true;
+                false
+            }
+        }
+    })
+}
+
+fn run() {
+    let mut line = lock();
+    loop {
+        let Some(job) = line.jobs.pop_front() else {
+            EMPTIED.notify_all();
+            line = HANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        line.busy = true;
+        drop(line);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        line = lock();
+        line.busy = false;
+        if ran.is_err() {
+            // What is left runs where it is asked from now on, and those
+            // waiting for the line are let go.
+            tracing::error!("submissions: a submission panicked on the submission thread; it is stopped");
+            line.dead = true;
+            let left: Vec<Job> = line.jobs.drain(..).collect();
+            EMPTIED.notify_all();
+            drop(line);
+            for job in left {
+                job();
+            }
+            return;
+        }
+    }
+}
+
+/// Hands `job` to the submission thread, behind what it was handed before.
+/// The job comes back to be run by the caller when the thread is off, is
+/// the caller, or is not there.
+pub(crate) fn send(job: Job) -> Option<Job> {
+    if !on() || here() || !started() {
+        return Some(job);
+    }
+    let mut line = lock();
+    if line.dead {
+        return Some(job);
+    }
+    line.jobs.push_back(job);
+    drop(line);
+    HANDED.notify_one();
+    None
+}
+
+/// Hands `job` behind what the thread holds if it holds anything (or runs
+/// one now); else gives it back to run now, in the caller's order, which is
+/// then the same.
+pub(crate) fn behind_handed(job: Job) -> Option<Job> {
+    if !on() || here() {
+        return Some(job);
+    }
+    let mut line = lock();
+    if line.dead || (line.jobs.is_empty() && !line.busy) {
+        return Some(job);
+    }
+    line.jobs.push_back(job);
+    drop(line);
+    HANDED.notify_one();
+    None
+}
+
+/// Waits until the thread has run everything handed to it so far. At once
+/// on the thread itself, or with the thread off.
+pub(crate) fn drain() {
+    if !on() || here() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("submissions: wait for the submission thread");
+    let mut line = lock();
+    while !line.dead && (line.busy || !line.jobs.is_empty()) {
+        line = EMPTIED.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
