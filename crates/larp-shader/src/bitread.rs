@@ -57,6 +57,7 @@ struct Scope {
     width: u32,
     abbrevs: Vec<Vec<Op>>,
     id: u64,
+    end: usize,
 }
 
 /// A bitstream reader over `bytes` (its magic number included).
@@ -86,7 +87,7 @@ impl<'a> Reader<'a> {
         Reader {
             bytes,
             bit: 32,
-            scopes: vec![Scope { width: 2, abbrevs: Vec::new(), id: u64::MAX }],
+            scopes: vec![Scope { width: 2, abbrevs: Vec::new(), id: u64::MAX, end: bytes.len() * 8 }],
             info: Vec::new(),
             pending: None,
             undefined_abbreviation: None,
@@ -206,6 +207,11 @@ impl<'a> Reader<'a> {
 
     fn define(&mut self) -> Result<Vec<Op>, ReadError> {
         let n = self.vbr(5)?;
+        // An operand takes at least four bits: a literal flag and an encoding.
+        let remaining = self.scope().end.saturating_sub(self.bit);
+        if n > (remaining / 4) as u64 {
+            return Err(ReadError::Malformed("abbreviation operands do not fit in the block"));
+        }
         let mut ops = Vec::with_capacity(n as usize);
         let mut i = 0;
         while i < n {
@@ -300,9 +306,14 @@ impl<'a> Reader<'a> {
     /// block is read whole here (its abbreviations kept for the blocks they
     /// name) and the reader is after it.
     pub fn enter(&mut self) -> Result<(), ReadError> {
-        let (id, width, _) = self.header()?;
+        let (id, width, words) = self.header()?;
+        let end = words
+            .checked_mul(32)
+            .and_then(|bits| self.bit.checked_add(bits))
+            .ok_or(ReadError::Truncated)?
+            .min(self.scope().end);
         let abbrevs = self.info.iter().find(|(b, _)| *b == id).map(|(_, a)| a.clone()).unwrap_or_default();
-        self.scopes.push(Scope { width, abbrevs, id });
+        self.scopes.push(Scope { width, abbrevs, id, end });
         if id == BLOCKINFO {
             self.blockinfo()?;
         }
@@ -533,6 +544,28 @@ mod tests {
             };
             assert_eq!(program.functions(), Ok(vec![crate::dxil::Declared { name: "main".into(), body: false }]));
         }
+    }
+
+    #[test]
+    fn function_survey_rejects_a_blockinfo_abbreviation_with_too_many_operands() {
+        let mut w = W::new();
+        let info = w.enter(2, BLOCKINFO, 2);
+        w.unabbrev(2, BLOCKINFO_SETBID, &[14]);
+        w.put(2, 2);
+        w.vbr(u64::MAX, 5);
+        w.exit(2, info);
+        let program = crate::DxilProgram {
+            kind: crate::ShaderKind::Compute,
+            shader_model: (6, 6),
+            dxil_version: 0x106,
+            bitcode: &w.bytes,
+            prefix: &[],
+            trailer: &[],
+        };
+        assert_eq!(
+            program.functions(),
+            Err(crate::ShaderError::Malformed("abbreviation operands do not fit in the block")),
+        );
     }
 
     #[test]
