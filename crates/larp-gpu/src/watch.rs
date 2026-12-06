@@ -53,6 +53,12 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     kept: false,
 });
 
+/// Whether the submission's asking still stands. A step can end it, so
+/// a flush checks the journal rather than remembering an earlier answer.
+pub(crate) fn asking_kept() -> bool {
+    journal().kept
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the

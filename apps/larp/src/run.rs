@@ -22,7 +22,8 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let prepared =
+        larp_loader::prepare(&original).with_context(|| format!("parsing {}", exe.display()))?;
     let hash = prepared.original_hash.to_hex();
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -119,6 +120,7 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    larp_hle::report_defaults();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -127,6 +129,7 @@ pub fn run(
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
+    larp_hle::texevents::placed_size_default();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]

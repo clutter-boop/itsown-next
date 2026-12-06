@@ -15,7 +15,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
@@ -71,6 +71,10 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// See [`super::HostShader::wave64`].
+    pub wave64: super::Wave64Cost,
+    /// See [`super::HostShader::memory_sites`].
+    pub memory_sites: [u32; 2],
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -292,6 +296,8 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Directory lookups emitted so far, by console block; empty until the first one.
+    memory_lookups: Vec<u32>,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -440,6 +446,9 @@ struct Lower<'a> {
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
+    /// The group barriers the lowering put in for a console wave of 64 in two host waves
+    /// (`Wave64Cost::barriers`), the console's own `s_barrier` not counted.
+    layer_barriers: u32,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
     /// here. See [`Self::gone`].
@@ -548,6 +557,72 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
         if !changed {
             return entry.into_iter().map(Option::flatten).collect();
         }
+    }
+}
+
+/// Count emitted directory lookups in all reachable blocks and on cycles.
+/// Visiting predecessors in reverse postorder gives one strongly connected
+/// component at a time; a path that leaves a loop and cannot get back to it
+/// is not part of it, even if it lies between its header and a back edge.
+fn memory_sites(blocks: &[Block], order: &[usize], lookups: &[u32]) -> [u32; 2] {
+    if lookups.is_empty() {
+        return [0; 2];
+    }
+    let mut unassigned = vec![false; blocks.len()];
+    for &b in order {
+        unassigned[b] = true;
+    }
+    let mut stack = Vec::new();
+    let mut in_loops = 0;
+    for &b in order {
+        if !std::mem::take(&mut unassigned[b]) {
+            continue;
+        }
+        stack.push(b);
+        let mut sites = 0;
+        let mut cyclic = blocks[b].preds.contains(&b);
+        while let Some(q) = stack.pop() {
+            sites += lookups[q];
+            for &pred in &blocks[q].preds {
+                if std::mem::take(&mut unassigned[pred]) {
+                    cyclic = true;
+                    stack.push(pred);
+                }
+            }
+        }
+        if cyclic {
+            in_loops += sites;
+        }
+    }
+    [lookups.iter().sum(), in_loops]
+}
+
+#[cfg(test)]
+mod memory_site_tests {
+    use super::*;
+
+    #[test]
+    fn counts_cycles_not_entrances_or_exits() {
+        let exits = [
+            Exit::Jump(1),
+            Exit::Branch { taken: 2, not_taken: 4 },
+            Exit::Branch { taken: 3, not_taken: 4 },
+            Exit::Jump(1),
+            Exit::Branch { taken: 4, not_taken: 5 },
+            Exit::End,
+            Exit::Jump(4),
+        ];
+        let mut blocks: Vec<_> = exits.into_iter().map(|exit| Block {
+            offset: 0, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit,
+        }).collect();
+        for (b, exit) in exits.into_iter().enumerate() {
+            for s in exit.successors() {
+                blocks[s].preds.push(b);
+            }
+        }
+        let order = crate::ir::reverse_postorder(&blocks);
+        assert_eq!(memory_sites(&blocks, &order, &[2, 0, 3, 1, 5, 7, 0]), [18, 9]);
+        assert_eq!(memory_sites(&blocks, &order, &[]), [0, 0]);
     }
 }
 
@@ -2707,6 +2782,7 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            memory_lookups: Vec::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -2806,6 +2882,7 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
+            layer_barriers: 0,
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
@@ -3535,7 +3612,12 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+            // (a group of more than one console wave counts its waves behind a barrier)
+            if self.s.lds_dwords > 0 {
+                self.layer_barriers += 1;
+            }
         }
+        let wave64 = self.wave64_cost();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3556,12 +3638,36 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            wave64,
+            memory_sites: memory_sites(&p.blocks, &order, &self.memory_lookups),
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    fn wave64_cost(&self) -> super::Wave64Cost {
+        use super::Wave64Form as F;
+        let form = if !self.x.native.wave64 || self.x.native.stage != HwStage::Cs {
+            F::None
+        } else if LANE_PAIRS.get() {
+            F::LanePairs
+        } else if self.local && self.local_any {
+            F::LocalAny
+        } else if self.local {
+            F::LocalWaves
+        } else if self.exchange.is_some() {
+            F::Exchange
+        } else if self.halves.is_some() {
+            F::Halves
+        } else if self.s.wave_size == Some(64) {
+            F::Host64
+        } else {
+            F::Free
+        };
+        super::Wave64Cost { form, barriers: if form == F::None { 0 } else { self.layer_barriers } }
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -4114,6 +4220,10 @@ impl<'a> Lower<'a> {
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        if self.memory_lookups.is_empty() {
+            self.memory_lookups.resize(self.x.p.blocks.len(), 0);
+        }
+        self.memory_lookups[self.cur_ir] += 1;
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5108,6 +5218,7 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
+        self.layer_barriers += 1;
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -6958,6 +7069,7 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
+            self.layer_barriers += 1;
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7122,6 +7234,7 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
+        self.layer_barriers += 1;
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7874,6 +7987,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            let c = self.cur;
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -8234,10 +8348,12 @@ impl<'a> Lower<'a> {
                 if props.0 & 0xFF == 11
                     && let Some(shift) = self.view_shift(&src)?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -9072,7 +9188,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, false)?;
                 let v = self.listed_shift(src, index);
-                self.shifts.insert(key, v);
+                self.shifts.insert((self.cur, *load, *first), v);
                 return Ok(Some(v));
             }
             Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
@@ -9093,8 +9209,15 @@ impl<'a> Lower<'a> {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        if !super::skip_heap_shift() {
+            let shift = self.shift_at(index);
+            return self.s.m.select(self.cur, in_heap, offset, shift);
+        }
+        let t = self.s.m.bool(true);
+        let not_in_heap = self.s.m.bin(self.cur, Bin::Xor, in_heap, t);
+        let at = self.begin_guarded(Some(not_in_heap));
         let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        self.end_guarded(at, &[(shift, offset)])[0]
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -13126,6 +13249,7 @@ impl<'a> Lower<'a> {
         {
             off = self.shifted(off, shift);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and

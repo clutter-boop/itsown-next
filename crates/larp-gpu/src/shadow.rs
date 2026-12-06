@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE, ID3D12Resource};
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -1996,16 +1996,42 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
+    /// zeroed, placed over a host heap of its own
     /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    /// The feed alone gets its mapping when the GPU upload heap is in use.
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<usize>)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let pool = crate::hostmem::Pool::FedHeap;
+        let mut mapped = None;
+        if crate::heapfeed::upload_requested() {
+            let fallback = |reason: &str| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("fed graphics heap: {reason}; using the copy queue"));
+            };
+            if !host.gpu_upload_heap_supported() {
+                fallback("GPU upload heaps are not supported");
+            } else {
+                mapped = host.uav_buffer_in_heap(pool, size, D3D12_HEAP_TYPE_GPU_UPLOAD).and_then(|(buffer, heap)| {
+                    let mut data = std::ptr::null_mut();
+                    let read = D3D12_RANGE { Begin: 0, End: 0 };
+                    // SAFETY: a live buffer, mapped whole and never read on the CPU.
+                    unsafe { buffer.Map(0, Some(&read), Some(&mut data)) }.ok()?;
+                    (!data.is_null()).then_some((buffer, heap, Some(data as usize)))
+                });
+                if mapped.is_none() {
+                    fallback("could not create or map the GPU upload buffer");
+                }
+            }
+        }
+        let (buffer, heap, data) = mapped.or_else(|| {
+            host.uav_buffer_in_heap(pool, size, D3D12_HEAP_TYPE_DEFAULT).map(|(buffer, heap)| (buffer, heap, None))
+        })?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2014,7 +2040,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, data))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -4572,9 +4598,9 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+    let fed = Shadow::fed_copy(from, to - from).map(|(shadow, mapped)| (Arc::new(shadow), mapped));
+    if let Some((fed, mapped)) = &fed
+        && crate::heapfeed::fill(fed, *mapped)
     {
         return Some(fed.clone());
     }

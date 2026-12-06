@@ -195,6 +195,20 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether `listed_shift` skips the `SLOT_SHIFTS` upload-heap load when
+/// `BYTES_IN_HEAP` is set (`LARP_SKIP_HEAP_SHIFT`, on by default; `0`
+/// restores the unconditional load + select).
+pub(crate) fn skip_heap_shift() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SKIP_HEAP_SHIFT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -227,6 +241,71 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 /// (`container::hash`). For containers made elsewhere (shader replacement).
 pub fn container_digest(container: &[u8]) -> [u8; 16] {
     container::hash(container.get(20..).unwrap_or_default())
+}
+
+/// How a console wave-64 compute program is run on the host ([`HostShader::wave64`]): the
+/// form its lowering took, and the group barriers the lowering put in its code (each one
+/// in the code once, however often it runs) that the console's program does not have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wave64Cost {
+    pub form: Wave64Form,
+    pub barriers: u32,
+}
+
+/// See [`Wave64Cost`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Wave64Form {
+    /// Not a console wave-64 compute program.
+    #[default]
+    None,
+    /// In host waves of 64.
+    Host64,
+    /// In the host's waves, its code reading no lane of the other half.
+    Free,
+    /// Each half a host wave of its own, neither reading the other's lanes.
+    Halves,
+    /// Two host waves that exchange what one reads of the other's lanes through LDS.
+    Exchange,
+    /// Two host waves, the mask and lane reads named so taken per host wave.
+    LocalWaves,
+    /// Two host waves, every mask and lane read taken per host wave.
+    LocalAny,
+    /// Each host thread two console lanes.
+    LanePairs,
+}
+
+impl Wave64Form {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::Host64,
+        Self::Free,
+        Self::Halves,
+        Self::Exchange,
+        Self::LocalWaves,
+        Self::LocalAny,
+        Self::LanePairs,
+    ];
+
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|&f| f == self).unwrap_or(0) as u32
+    }
+
+    pub fn from_index(i: u32) -> Option<Self> {
+        Self::ALL.get(i as usize).copied()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Host64 => "host waves of 64",
+            Self::Free => "no lane read across halves",
+            Self::Halves => "halves on their own",
+            Self::Exchange => "two host waves exchanging",
+            Self::LocalWaves => "local waves",
+            Self::LocalAny => "local waves, every read",
+            Self::LanePairs => "lane pairs",
+        }
+    }
 }
 
 /// A translated shader and what the host binds for it.
@@ -273,6 +352,13 @@ pub struct HostShader {
     /// those left out where no LDS write can lie since the halves last met
     /// (`lower::lds_left_out`). Zero for every other program.
     pub lds_meetings: [u32; 2],
+    /// How a console wave-64 compute program runs on a host of 32-lane waves, and the group
+    /// barriers the lowering added for it ([`Wave64Cost`]), for the log.
+    pub wave64: Wave64Cost,
+    /// Static sites where the translation emits a title-memory directory lookup, and how
+    /// many are in cycles of its lowered console control flow. A wide scalar load may
+    /// emit more than one lookup. These are not counts of executions on the card.
+    pub memory_sites: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -390,6 +476,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        wave64: Wave64Cost::default(),
+        memory_sites: [0; 2],
     })
 }
 
@@ -1002,6 +1090,8 @@ fn emit_program(
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
+        wave64: l.wave64,
+        memory_sites: l.memory_sites,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
@@ -1149,4 +1239,17 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod wave64_tests {
+    use super::Wave64Form;
+
+    #[test]
+    fn wave64_forms_round_trip_through_their_index() {
+        for f in Wave64Form::ALL {
+            assert_eq!(Wave64Form::from_index(f.index()), Some(f));
+        }
+        assert_eq!(Wave64Form::from_index(Wave64Form::ALL.len() as u32), None);
+    }
 }

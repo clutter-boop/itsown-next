@@ -109,6 +109,80 @@ const BOUND: u64 = 256 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+
+fn placed_size_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PLACED_TEXTURE_SIZE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Said before the title runs, including when the switch keeps the old
+/// query or the title has not made any placed textures yet.
+pub fn placed_size_default() {
+    let state = if placed_size_enabled() { "on" } else { "off" };
+    tracing::info!("defaults: reuse placed texture allocation sizes {state} (LARP_PLACED_TEXTURE_SIZE=0 turns it off)");
+}
+
+/// One driver query per creation is redundant when the size of the piece
+/// and the size asked from the returned resource's description agree. Ask
+/// on the first and every 1024th placement in each allocator case: the
+/// mip cache uses these bytes, so the old answer wins on a mismatch and
+/// is used from then on.
+struct PlacedSize {
+    seen: [AtomicU64; 8],
+    disagreed: AtomicBool,
+}
+
+static PLACED_SIZE: PlacedSize = PlacedSize::new();
+
+impl PlacedSize {
+    const fn new() -> Self {
+        Self { seen: [const { AtomicU64::new(0) }; 8], disagreed: AtomicBool::new(false) }
+    }
+
+    fn bytes(&self, enabled: bool, allocated: u64, how: u32, query: impl FnOnce() -> u64) -> u64 {
+        if !enabled || self.disagreed.load(Relaxed) {
+            return query();
+        }
+        let n = self.seen[(how & 7) as usize].fetch_add(1, Relaxed) + 1;
+        if n != 1 && n % 1024 != 0 {
+            return allocated;
+        }
+        let queried = query();
+        let placement = match (how & 4 != 0, how & 3) {
+            (true, 0) => "small",
+            (true, _) => "small past target",
+            (false, 1) => "ordinary past target",
+            (false, 2) => "dedicated",
+            _ => "ordinary",
+        };
+        if queried != allocated {
+            if !self.disagreed.swap(true, Relaxed) {
+                tracing::warn!(
+                    "placed texture sizes: {placement} allocation of {allocated} bytes queried as {queried} bytes; \
+                     using the device query for all placements"
+                );
+            }
+        } else if n == 1 {
+            tracing::info!("placed texture sizes: {placement} sample agreed at {queried} bytes");
+        }
+        queried
+    }
+}
+
+#[cfg(test)]
+mod placed_size_tests {
+    use super::PlacedSize;
+
+    #[test]
+    fn samples_each_case_and_returns_to_the_query_after_disagreement() {
+        let sizes = PlacedSize::new();
+        assert_eq!(sizes.bytes(false, 4, 0, || 8), 8);
+        assert_eq!(sizes.bytes(true, 4, 0, || 4), 4);
+        assert_eq!(sizes.bytes(true, 4, 0, || panic!("unsampled")), 4);
+        assert_eq!(sizes.bytes(true, 4, 4, || 8), 8);
+        assert_eq!(sizes.bytes(true, 4, 0, || 16), 16);
+    }
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -576,15 +650,16 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, allocated, how)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                // SAFETY: a plain query on a live resource.
+                let made = unsafe { texture.GetDesc() };
+                let bytes = PLACED_SIZE.bytes(placed_size_enabled(), allocated, how, || {
+                    // SAFETY: a plain query on the live device with the resource's description.
+                    unsafe { host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes }
+                });
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)

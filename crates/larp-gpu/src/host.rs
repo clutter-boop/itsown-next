@@ -395,13 +395,36 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some(m)
+}
+
+pub(crate) struct PcMemory {
+    pub(crate) free: u64,
+    pub(crate) total: u64,
+    pub(crate) committed: u64,
+    pub(crate) commit_limit: u64,
+}
+
+/// The PC's available physical memory and commit figures, in bytes, as
+/// Windows reports them to this process.
+pub(crate) fn pc_memory() -> Option<PcMemory> {
+    let m = memory_status()?;
+    Some(PcMemory {
+        free: m.ullAvailPhys,
+        total: m.ullTotalPhys,
+        committed: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+        commit_limit: m.ullTotalPageFile,
+    })
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -470,7 +493,6 @@ fn sweep() {
 /// memory then pays for.
 fn log_memory() {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     static SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 != 0 {
@@ -487,17 +509,13 @@ fn log_memory() {
             mb(p.PeakPagefileUsage as u64)
         )
     });
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let pc = (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| {
+    let pc = pc_memory().map(|pc| {
         format!(
             "{} MB free of {} MB, {} MB committed of a limit of {} MB",
-            mb(m.ullAvailPhys),
-            mb(m.ullTotalPhys),
-            mb(m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile)),
-            mb(m.ullTotalPageFile)
+            mb(pc.free),
+            mb(pc.total),
+            mb(pc.committed),
+            mb(pc.commit_limit)
         )
     });
     let card = host().and_then(Host::video_memory).map(|[budget, used, _, shared]| {
@@ -3021,6 +3039,11 @@ impl StepFrom {
     }
 }
 
+struct DeferredHeapPass {
+    frame: u64,
+    heap: crate::descriptor::HeldHeap,
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
@@ -3033,6 +3056,9 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    /// Where the first shader that picks buffers from the heap asks for
+    /// its copies. Replaced before any submission planning reads steps.
+    HeapPass(DeferredHeapPass),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -3057,6 +3083,9 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Marker positions in `copies`, in recording order. Lists without
+    /// a pass need neither an allocation nor a scan of their steps.
+    heap_passes: Vec<usize>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3144,6 +3173,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            heap_passes,
             uploads,
             upload_bytes,
             kept,
@@ -3171,6 +3201,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        heap_passes.clear();
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -4450,6 +4481,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
                 Step::Run(_) => item(5, 0, 0, 0, None),
                 Step::Host(_) => continue,
+                Step::HeapPass(_) => unreachable!("heap pass before card-order planning"),
             });
         }
     }
@@ -4985,6 +5017,7 @@ fn blocked_by_steps<'a>(
             }
             Step::Run(_) => return Some((WHY_RUN, None)),
             Step::GpuWrite(..) | Step::Host(_) => {}
+            Step::HeapPass(_) => unreachable!("heap pass before checking flights"),
         }
     }
     read_stat.map(|stat| (WHY_READ, stat))
@@ -5141,7 +5174,15 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    // Not `settle_now`: this runs inside a pass of `crate::queue::release_held`,
+    // with its lock held, and the submission thread may be at a queue's
+    // signal that takes that lock (`crate::fence::signal`, when what it was
+    // behind has landed): a drain here would wait for it while it waits
+    // for us. What was handed and not yet sent is left out; a wait only it
+    // meets stays held, and is looked at again once it lands (the helper
+    // after a landing, the value watcher). The present drains before its
+    // passes, outside the lock.
+    settle_sent(WHY_VALUE);
     wait.met().then_some([0; 2])
 }
 
@@ -5153,6 +5194,15 @@ pub(crate) fn settle_now(why: usize) {
     }
     // What the submission thread was handed is in the air too.
     crate::submitter::drain();
+    settle_sent(why);
+}
+
+/// [`settle_now`] without waiting for the submission thread: the flights
+/// already sent, not what it still holds.
+fn settle_sent(why: usize) {
+    if !late() {
+        return;
+    }
     let Some(host) = host() else {
         return;
     };
@@ -8616,6 +8666,15 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        if crate::draw::heap_pass_on_submit() {
+            // The pass mirrors slots, queues uploads for the drain below,
+            // and retires old copies without submitting or settling.
+            // Keep the pass and the send in one submission order even
+            // when the submitter falls back to its caller.
+            for list in runs {
+                list.resolve_heap_passes();
+            }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -8673,6 +8732,7 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::heapfeed::begin_submission(this_submission);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -8742,19 +8802,22 @@ impl Host {
             // [`refresh_late`]): whether the title wrote them under the
             // flights' writes is told by this asking.
             PLANNED.with(|p| {
-                for planned in p.borrow().values() {
-                    let pieces: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = match planned {
-                        Planned::Copy(source, _, src, len, _) => vec![(source, *src, *src + *len)],
-                        Planned::Refresh(pieces) => pieces.iter().map(|(w, a, b)| (w, *a, *b)).collect(),
-                        Planned::Fill(shadow, _, _, _, _, from, to) => vec![(shadow, *from, *to)],
-                        Planned::Wait(..) => Vec::new(),
-                    };
-                    for (shadow, a, b) in pieces {
-                        if shadow.unwatched() {
-                            continue;
-                        }
+                let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a, b| {
+                    if !shadow.unwatched() {
                         let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
                         *span = (span.0.min(a), span.1.max(b));
+                    }
+                };
+                for planned in p.borrow().values() {
+                    match planned {
+                        Planned::Copy(source, _, src, len, _) => add(source, *src, *src + *len),
+                        Planned::Refresh(pieces) => {
+                            for (shadow, a, b) in pieces {
+                                add(shadow, *a, *b);
+                            }
+                        }
+                        Planned::Fill(shadow, _, _, _, _, from, to) => add(shadow, *from, *to),
+                        Planned::Wait(..) => {}
                     }
                 }
             });
@@ -8793,18 +8856,29 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        crate::submitzones::to(crate::submitzones::Place::Steps);
+        // Rechecking can turn fills into waits. Group the final waits once,
+        // with no allocation when the plan asks for none.
+        let waits_by_run = PLANNED.with(|p| {
+            let mut waits = Vec::new();
+            for plan in p.borrow().values() {
+                if let &Planned::Wait(l, a, b) = plan {
+                    if waits.is_empty() {
+                        waits.resize_with(runs.len(), Vec::new);
+                    }
+                    waits[l].push((a, b));
+                }
+            }
+            waits
+        });
         for (i, list) in runs.iter().enumerate() {
-            crate::submitzones::to(crate::submitzones::Place::Steps);
+            if i != 0 {
+                crate::submitzones::to(crate::submitzones::Place::Steps);
+            }
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                p.borrow().values().filter_map(|v| match v {
-                    &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                    _ => None,
-                }).collect()
-            });
-            if !waits.is_empty() {
+            if let Some(waits) = waits_by_run.get(i).filter(|waits| !waits.is_empty()) {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
                     let waiting = std::time::Instant::now();
@@ -8985,29 +9059,25 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
+            let mut backs = Vec::new();
+            for list in runs {
+                backs.extend(
+                    list.deferred()
                         .backs
                         .iter()
                         .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
                         .map(|&(_, at, [row, rows, pitch])| {
                             let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
                             (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+                        }),
+                );
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (list, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(list.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -10090,6 +10160,72 @@ impl HostList {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn defer_heap_pass(&self, frame: u64, heap: &crate::descriptor::Heap) {
+        let mut deferred = self.deferred();
+        if deferred.heap_passes.iter().rev().any(|&at| {
+            let Step::HeapPass(pass) = &deferred.copies[at] else { unreachable!() };
+            pass.frame == frame && std::ptr::eq(pass.heap.get(), heap)
+        }) {
+            return;
+        }
+        let at = deferred.copies.len();
+        deferred.heap_passes.push(at);
+        deferred.copies.push(Step::HeapPass(DeferredHeapPass { frame, heap: crate::descriptor::HeldHeap::new(heap) }));
+    }
+
+    /// The detached list is ours until it is sent. Take its steps out
+    /// while mirroring: releasing pins can destroy resources, and owned
+    /// uses take the deferred lock themselves. They observe open buffer
+    /// locks now, not when the shader was recorded.
+    fn resolve_heap_passes(&self) {
+        let (mut copies, mut refreshed, mut markers) = {
+            let mut deferred = self.deferred();
+            if deferred.heap_passes.is_empty() {
+                return;
+            }
+            (
+                std::mem::take(&mut deferred.copies),
+                std::mem::take(&mut deferred.refreshed),
+                std::mem::take(&mut deferred.heap_passes),
+            )
+        };
+        let replacements = markers
+            .drain(..)
+            .map(|at| {
+                let Step::HeapPass(pass) = &copies[at] else { unreachable!() };
+                if !crate::draw::take_heap_pass_frame(pass.frame) {
+                    return (at, Vec::new());
+                }
+                let heap = pass.heap.get();
+                let spans = crate::draw::State::run_heap_pass(heap, heap.host().unwrap(), None);
+                let mut added = Vec::with_capacity(spans.len());
+                for (shadow, from, to) in spans.iter() {
+                    let ask = Ask::sized(crate::askwhy::Who::HeapViews, to - from);
+                    if shadow.only_held() {
+                        shadow.owned_use(self, *from, to - from, ask);
+                    } else {
+                        let len = (to - from).min(shadow.left(*from));
+                        added.push(Step::Refresh(shadow.clone(), *from as usize, len as usize, ask));
+                    }
+                }
+                (at, added)
+            })
+            .collect();
+        use crate::heap_pass::StepKind;
+        crate::heap_pass::splice(&mut copies, replacements, &mut refreshed, |step| match step {
+            Step::Copy(..) | Step::Run(_) => StepKind::Reset,
+            Step::Refresh(shadow, from, len, _) =>
+                StepKind::Refresh((std::sync::Arc::as_ptr(shadow) as usize, *from, *len)),
+            Step::Exact(shadow, from, len, _) =>
+                StepKind::Refresh((std::sync::Arc::as_ptr(shadow) as usize, *from, *len | 1 << 63)),
+            _ => StepKind::Other,
+        });
+        let mut deferred = self.deferred();
+        deferred.copies = copies;
+        deferred.refreshed = refreshed;
+        deferred.heap_passes = markers;
+    }
+
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     ///
     /// Each copy is done at submission through the kernel, which reports a
@@ -10865,6 +11001,7 @@ impl HostList {
                     Step::Run(_) => at!("step: work that may write title memory"),
                     Step::Host(_) | Step::HostRead(..) => at!("step: host work"),
                     Step::GpuWrite(..) => at!("step: shader writes declared"),
+                    Step::HeapPass(_) => unreachable!("heap pass before running deferred steps"),
                 })
             } else {
                 larp_tracy::Zone::off()
@@ -10877,6 +11014,7 @@ impl HostList {
                 .then(std::time::Instant::now);
             let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
+                Step::HeapPass(_) => unreachable!("heap pass before running deferred steps"),
                 &Step::Copy(dst, src, len, made) => {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -11233,7 +11371,8 @@ impl Batch {
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
-        if ahead {
+        // Diagnostics still count the ranges filtered out as known views.
+        if ahead && (cfg!(feature = "diagnostics") || !crate::watch::asking_kept()) {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
@@ -13035,20 +13174,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !self.gpu_upload_heap_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -13087,6 +13213,24 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Whether D3D12 exposes GPU upload heaps on this device (Resizable BAR
+    /// on a discrete adapter).
+    pub(crate) fn gpu_upload_heap_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
@@ -13145,16 +13289,17 @@ impl Host {
     /// further buffer placed in the heap shows the same bytes from another
     /// first byte ([`Host::uav_buffer_from`]). Zeroed, as a committed buffer
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
-    /// (`crate::hostmem`).
+    /// (`crate::hostmem`). `kind` is DEFAULT or GPU_UPLOAD; the latter can
+    /// also be mapped, if the device accepts this shape on such a heap.
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, kind: D3D12_HEAP_TYPE) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                Type: kind,
                 ..Default::default()
             },
             Alignment: 0,

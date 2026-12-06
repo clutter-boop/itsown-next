@@ -7,14 +7,16 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory into upload memory at once, on the
-//! caller's thread, and a copy of them into the card buffer is queued.
+//! the bytes are taken from title memory at once, on the caller's thread.
+//! Normally they go into upload memory and a copy into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
-//! and 5, [`cards_own`]) are never a copy's destination.
+//! and 5, [`cards_own`]) are skipped in announcements. With a mapped GPU
+//! upload heap, the first fill goes there directly and announcements do
+//! too when no submission is in flight and no older copy waits to go up.
 //!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
@@ -59,6 +61,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
+
+#[path = "heapfeed_gate.rs"]
+mod gate;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +206,9 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// A write-only mapping of `shadow.buffer` for the feed, or none on a
+    /// DEFAULT heap. The buffer stays alive for the run.
+    mapped: Option<usize>,
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -216,6 +224,9 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// Latest submission allowed to send work using the heap. Taken under
+    /// this lock before it sends anything ([`begin_submission`]).
+    gate: gate::Gate,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -236,6 +247,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    gate: gate::Gate::new(),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -273,6 +285,26 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static MAPPED: AtomicBool = AtomicBool::new(false);
+/// Bytes written directly or queued for copies since the last line, on a
+/// mapped heap (not including its first fill).
+static MAPPED_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// On x86-64, try GPU upload heaps by default unless `LARP_UPLOAD_HEAP=0`.
+/// Track submissions from the start, before the first fill can publish a mapping.
+pub(crate) fn upload_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(target_arch = "x86_64") && gate::upload_enabled(std::env::var_os("LARP_UPLOAD_HEAP").as_deref()))
+}
+
+/// Marks a submission that can access the mapped heap, before it sends
+/// any work. With the feed's lock this also puts the submission behind
+/// the CPU writes already made, even when there are no copies queued.
+pub(crate) fn begin_submission(number: u64) {
+    if upload_requested() {
+        feed().gate.begin_submission(number);
+    }
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -319,17 +351,9 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+    /// Takes title bytes while holding the feed's lock, updating the check's
+    /// model before writing to the write-combined destination.
+    fn take_into(&mut self, start: usize, from: usize, to: usize, data: *mut u8) {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
@@ -337,15 +361,46 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
-            return Ok(());
+            return;
         }
+        let _ = start;
         take(from, data, to - from);
+    }
+
+    /// Takes title bytes `[from, to)` under the feed's lock, directly into
+    /// the card buffer if safe (`Ok(true)`), or into upload memory and
+    /// queues their copy (`Ok(false)`). `made`: upload
+    /// memory made for this range's [`Want`] with the lock let go, taken
+    /// first; what of it is not used stays there for the caller to drop
+    /// with the lock let go. `Err`: the range needs upload memory not yet
+    /// made, and nothing was taken or queued.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<bool, Want> {
+        let len = (to - from) as u64;
+        let mapped = self.heap.as_ref().and_then(|heap| heap.mapped);
+        if let Some(data) = mapped
+            && self.gate.may_write(crate::host::finished(), !self.queued.is_empty())
+        {
+            self.take_into(start, from, to, (data + (from - start)) as *mut u8);
+            MAPPED_BYTES[0].fetch_add(len, Ordering::Relaxed);
+            return Ok(true);
+        }
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        self.take_into(start, from, to, data);
+        if mapped.is_some() {
+            MAPPED_BYTES[1].fetch_add(len, Ordering::Relaxed);
+        }
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
-        Ok(())
+        Ok(false)
     }
+}
+
+/// Orders this thread's write-combined stores before publishing them to
+/// the submission thread through the feed's lock.
+fn publish_mapped() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86-64; only x86-64 selects a mapped heap.
+    unsafe { std::arch::x86_64::_mm_sfence() };
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -358,12 +413,12 @@ fn no_upload_memory() {
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
-/// queued). Its upload memory is made first with no lock held
+/// queued or written directly). On the staged path its upload memory is made first with no lock held
 /// ([`Feed`]); the lock is then taken again, and if another fill came first
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<usize>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -378,7 +433,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Some(data) = mapped {
+            // No recorded list can name the buffer before it is published.
+            feed.take_into(start, start, end, data as *mut u8);
+            publish_mapped();
+            MAPPED.store(true, Ordering::Release);
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -403,13 +463,19 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        if mapped.is_some() {
+            tracing::info!(
+                "fed graphics heap: GPU upload heap on by default; LARP_UPLOAD_HEAP=0 turns it off"
+            );
+            return true;
+        }
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -510,12 +576,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut direct = false;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                    Ok(mapped) => {
+                        direct |= mapped;
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -540,6 +608,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                 }
                 count(REFUSED + 1, (passed - kept) as u64);
             }
+        }
+        if direct {
+            publish_mapped();
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
@@ -1468,7 +1539,7 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
-/// For the frame line, when the heap is fed: per frame, the copies queued
+/// For the frame line, when the heap is fed: per frame, the ranges fed
 /// and their megabytes by [`Event`], the ranges refused and dropped, and
 /// the microseconds announcements held the feed's lock. (What the copy
 /// queue was sent, and the submissions put behind it: `crate::host`
@@ -1480,6 +1551,8 @@ pub(crate) fn line(frames: f64) {
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
+    let mapped = MAPPED.load(Ordering::Acquire);
+    let transfers = if mapped { "ranges fed" } else { "copies queued" };
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
     let [w, f, r, k, t, m, p, i, l] = [
         Event::WriteBack,
@@ -1494,7 +1567,7 @@ pub(crate) fn line(frames: f64) {
     ]
     .map(e);
     tracing::debug!(
-        "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
+        "the fed graphics heap per frame: {transfers} (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
@@ -1526,6 +1599,13 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    if mapped {
+        let [direct, staged] = MAPPED_BYTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "fed graphics heap: wrote {:.2} MB directly per frame, queued {:.2} MB for copies per frame",
+            mb(direct), mb(staged)
+        );
+    }
     lie_line(frames);
 }
 

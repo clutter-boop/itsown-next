@@ -21,7 +21,11 @@ use std::time::{Duration, Instant};
 struct Survey {
     shaders: u64,
     /// Containers with no `DXIL` part, or one that could not be read: by why.
-    unread: HashMap<String, u64>,
+    unread: HashMap<String, (u64, Vec<String>)>,
+    bitcode_ranges: HashMap<&'static str, u64>,
+    magic_shifts: HashMap<Option<i64>, u64>,
+    magic_absent: u64,
+    xdat_kinds: HashMap<u32, u64>,
     by_stage: HashMap<&'static str, u64>,
     by_model: HashMap<(u8, u8), u64>,
     /// Shaders whose prefix carries the console's `XDAT` table.
@@ -40,6 +44,12 @@ struct Survey {
     waves: HashMap<(&'static str, bool), u64>,
     lane_bound: u64,
     lane_bound_examples: Vec<String>,
+    /// Wave-64 compute programs translated (or taken from the cache), each hash once: by the
+    /// form their lowering took for the host's waves, with the group barriers it added
+    /// (`larp_shader::emit::Wave64Cost`), and the programs with the most of them.
+    translated: std::collections::HashSet<String>,
+    forms: HashMap<&'static str, (u64, u64)>,
+    most_barriers: Vec<(u32, String)>,
     /// Shaders since the last line, and when it was written.
     since: u64,
     written: Option<Instant>,
@@ -70,7 +80,7 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
     if !on() {
         return;
     }
-    use larp_shader::{Container, DxilProgram, FourCC};
+    use larp_shader::{Container, DxilLayout, DxilProgram, FourCC, ShaderError};
     // The GFX10 programs' wave sizes; for one of 64 lanes, whether its code
     // reads other lanes (a build of the program, only for those).
     let waves: Vec<(&'static str, bool)> = Container::parse(bytes)
@@ -79,12 +89,21 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
         .map(|programs| programs.iter().map(|p| (stage_name(p.stage), p.wave64)).collect())
         .unwrap_or_default();
     let lane_bound = waves.iter().any(|w| w.1) && larp_shader::emit::lane_reads(bytes).iter().any(|&n| n > 0);
+    let mut layout = None;
+    let mut failed_probe = None;
     let read = (|| {
-        let c = Container::parse(bytes).map_err(|e| format!("container: {e}"))?;
-        let part = c.part(FourCC::DXIL).ok_or_else(|| "no DXIL part".to_owned())?;
-        let program = DxilProgram::parse(part.data).map_err(|e| format!("program: {e}"))?;
-        let functions = program.functions().map_err(|e| format!("bitcode: {e}"))?;
-        Ok::<_, String>((program.shader_model, program.xbox_extras().xdat, functions))
+        let c = Container::parse(bytes).map_err(|e| (format!("container: {e}"), None))?;
+        let part = c.part(FourCC::DXIL).ok_or_else(|| ("no DXIL part".to_owned(), None))?;
+        let probe = layout.insert(DxilLayout::inspect(part.data));
+        let program = DxilProgram::parse(part.data).map_err(|e| {
+            failed_probe = Some(probe.first_llvm_magic());
+            (format!("program: {e}"), None)
+        })?;
+        let functions = program.functions().map_err(|e| match e {
+            ShaderError::DxilAbbreviation { .. } => ("bitcode: an abbreviation not defined".to_owned(), Some(e.to_string())),
+            _ => (format!("bitcode: {e}"), None),
+        })?;
+        Ok::<_, (String, Option<String>)>((program.shader_model, functions))
     })();
     let mut guard = SURVEY.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(Survey::default);
@@ -100,15 +119,35 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
             s.lane_bound_examples.push(hash.to_owned());
         }
     }
-    let (model, xdat, functions) = match read {
+    if let Some(probe) = &layout {
+        s.xdat += u64::from(probe.xdat);
+        for kind in probe.xdat_kinds() {
+            *s.xdat_kinds.entry(kind).or_default() += 1;
+        }
+        if let Some(found) = failed_probe {
+            *s.bitcode_ranges.entry(probe.bitcode_range()).or_default() += 1;
+            match found {
+                Some(at) => *s.magic_shifts.entry(probe.llvm_magic_shift(at)).or_default() += 1,
+                None => s.magic_absent += 1,
+            }
+        }
+    }
+    let (model, functions) = match read {
         Ok(r) => r,
-        Err(why) => {
-            *s.unread.entry(why).or_default() += 1;
+        Err((why, example)) => {
+            let (count, examples) = s.unread.entry(why).or_default();
+            *count += 1;
+            if examples.len() < EXAMPLES {
+                if let (Some(probe), Some(found)) = (&layout, failed_probe) {
+                    examples.push(format!("{hash}: DXIL {}", probe.describe(found)));
+                } else if let Some(example) = example {
+                    examples.push(format!("{hash}: {example}"));
+                }
+            }
             return;
         }
     };
     *s.by_model.entry(model).or_default() += 1;
-    s.xdat += u64::from(xdat);
     let mut names: Vec<String> = functions.iter().filter(|f| !f.body).map(|f| counted(&f.name)).collect();
     names.sort_unstable();
     names.dedup();
@@ -121,6 +160,28 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
         if entry.1.len() < EXAMPLES {
             entry.1.push(hash.to_owned());
         }
+    }
+}
+
+/// Program `hash` was translated (or taken from the cache) to `host`.
+pub(crate) fn translated(hash: &str, host: &larp_shader::emit::HostShader) {
+    let w = host.wave64;
+    if !on() || w.form == larp_shader::emit::Wave64Form::None {
+        return;
+    }
+    let mut guard = SURVEY.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(Survey::default);
+    if !s.translated.insert(hash.to_owned()) {
+        return;
+    }
+    s.since += 1;
+    let f = s.forms.entry(w.form.name()).or_default();
+    f.0 += 1;
+    f.1 += u64::from(w.barriers);
+    if w.barriers > 0 {
+        s.most_barriers.push((w.barriers, hash.to_owned()));
+        s.most_barriers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        s.most_barriers.truncate(8);
     }
 }
 
@@ -154,10 +215,14 @@ pub(crate) fn report() {
     };
     let stages = sorted(s.by_stage.iter().map(|(k, &n)| ((*k).to_owned(), n)).collect());
     let models = sorted(s.by_model.iter().map(|(&(a, b), &n)| (format!("{a}.{b}"), n)).collect());
-    let unread = sorted(s.unread.iter().map(|(k, &n)| (k.clone(), n)).collect());
+    let unread = sorted(s.unread.iter().map(|(k, (n, _))| (k.clone(), *n)).collect());
     let waves = sorted(
         s.waves.iter().map(|(&(stage, wide), &n)| (format!("{stage} wave{}", if wide { 64 } else { 32 }), n)).collect(),
     );
+    let mut forms: Vec<(&str, u64, u64)> = s.forms.iter().map(|(&k, &(n, b))| (k, n, b)).collect();
+    forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let forms: Vec<String> = forms.into_iter().map(|(k, n, b)| format!("{k} {n} ({b} layer barriers)")).collect();
+    let most: Vec<String> = s.most_barriers.iter().map(|(b, h)| format!("{h} {b}")).collect();
     let mut ops: Vec<(String, u64)> = Vec::new();
     let mut other: Vec<(String, u64, String)> = Vec::new();
     for (name, (n, examples)) in &s.names {
@@ -172,15 +237,34 @@ pub(crate) fn report() {
     tracing::info!(
         "DXIL survey: {} shaders read ({stages}); shader models: {models}; with the console's XDAT table: {}; not \
          read: {}; GFX10 programs by wave size: {waves}; wave-64 programs that read other lanes as the console's: {} \
-         (e.g. {}); declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
+         (e.g. {}); wave-64 compute programs translated, by how they run in the host's waves: {} (most \
+         layer barriers: {}); declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
          DXIL's operations by class, by shaders: {}",
         s.shaders,
         s.xdat,
         if unread.is_empty() { "none".to_owned() } else { unread },
         s.lane_bound,
         s.lane_bound_examples.join(" "),
+        if forms.is_empty() { "none".to_owned() } else { forms.join(", ") },
+        if most.is_empty() { "none".to_owned() } else { most.join(" ") },
         s.only_ops,
         if other.is_empty() { "none".to_owned() } else { other.join("; ") },
         sorted(ops),
     );
+    if !s.unread.is_empty() || !s.xdat_kinds.is_empty() {
+        let ranges = sorted(s.bitcode_ranges.iter().map(|(&range, &n)| (range.to_owned(), n)).collect());
+        let mut shifts: Vec<_> = s.magic_shifts.iter().map(|(&shift, &n)| {
+            (shift.map_or_else(|| "no declared start".to_owned(), |d| format!("{d:+} B")), n)
+        }).collect();
+        shifts.push(("not in part".to_owned(), s.magic_absent));
+        let shifts = sorted(shifts);
+        let kinds = sorted(s.xdat_kinds.iter().map(|(&kind, &n)| (format!("{kind:#04x}"), n)).collect());
+        let mut examples: Vec<_> = s.unread.values().flat_map(|(_, examples)| examples).map(String::as_str).collect();
+        examples.sort_unstable();
+        tracing::info!(
+            "DXIL survey diagnostics: XDAT entries by kind: {kinds}; unread program bitcode range: {ranges}; \
+             first LLVM magic minus declared start: {shifts}; examples: {}",
+            examples.join("; "),
+        );
+    }
 }

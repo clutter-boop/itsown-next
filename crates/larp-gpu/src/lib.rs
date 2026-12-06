@@ -69,6 +69,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod heap_pass;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -128,8 +129,14 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
-pub use hostmem::title_wc_heap;
+pub use hostmem::{title_physical_commit, title_physical_lock, title_physical_pages, title_wc_heap};
 pub use titleviews::title_memory_view;
+/// Whether the title's submissions are prepared and sent on the layer's
+/// submission thread (`submitter`; on by default), for the startup line
+/// of the defaults in effect.
+pub fn submission_thread() -> bool {
+    submitter::on()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
