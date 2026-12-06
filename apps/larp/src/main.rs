@@ -230,8 +230,10 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 /// A reader that stops early (`victory.exe inspect ... | head`) closes our
-/// stdout, and `println!` then panics; end the program as a closed pipe ends
-/// any other command-line tool instead.
+/// stdout, and `println!` then panics; end the program without the panic
+/// message instead. The exit code stays nonzero (as a closed pipe ends other
+/// command-line tools): the output was not all read, and a command whose code
+/// carries its result (`nvprofile`) must not read as a success.
 fn exit_quietly_when_stdout_closes() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -247,7 +249,7 @@ fn exit_quietly_when_stdout_closes() {
             .iter()
             .any(|code| message.ends_with(code));
         if message.starts_with("failed printing to stdout") && pipe_closed {
-            std::process::exit(0);
+            std::process::exit(1);
         }
         default(info);
     }));
