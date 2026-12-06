@@ -208,6 +208,12 @@ pub(super) fn hot() -> Option<&'static Hot> {
     SESSION.get()?.cache.get()?.hot.as_ref().filter(|_| super::make::hot_replayable() != Some(false))
 }
 
+/// Whether the menu, render phases or first views of the world may still
+/// need pipelines kept live during warmup.
+pub(super) fn warming_world() -> bool {
+    !WINDOW.complete(crate::frame::current())
+}
+
 pub(super) fn mode() -> &'static str {
     match SESSION.get() {
         Some(_) if hot().is_some() && super::make::hot_replayable() == Some(true) => "hot",

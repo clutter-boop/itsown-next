@@ -39,6 +39,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use larp_pipeline::first_use::HotTail;
+use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
 
 use super::{Shader, profile};
 use super::host::{GraphicsState, HostPipeline};
@@ -162,16 +163,16 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self, inline: Option<ThreadId>) {
+    fn make(self: &Arc<Self>, inline: Option<ThreadId>) {
         if self.made.get().is_some() {
             return;
         }
         BUILD_TIMES.set(BuildTimes::default());
         let began = Instant::now();
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, Some(self), None),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, Some(self), None);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -225,6 +226,9 @@ impl Pending {
             let ready = made.is_some();
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(ready), Ordering::Relaxed);
+            if let Some(p) = &made {
+                p.pso.track(hot.is_some() || retain);
+            }
             let _ = self.made.set(Made {
                 pipeline: made,
                 times: BUILD_TIMES.get(),
@@ -256,6 +260,15 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Makes the PSO alone again, with the same bindings and creation
+    /// description as the pipeline whose state was evicted.
+    pub(super) fn rebuild(&self, previous: &HostPipeline) -> Option<ID3D12PipelineState> {
+        let graphics = self.base.as_deref().unwrap_or(self).graphics.as_deref();
+        let rebuilt = HostPipeline::new(&self.shaders, graphics, self.base.is_some(), None, Some(previous))?;
+        let super::evict::Pso::Fixed(pso) = rebuilt.pso else { unreachable!() };
+        Some(pso)
     }
 
     /// Whether it is a compute pipeline.
@@ -776,7 +789,7 @@ fn claim(p: &Pending) -> bool {
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     p.make(Some(std::thread::current().id()));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -1506,7 +1519,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).

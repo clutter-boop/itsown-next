@@ -516,7 +516,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) pso: super::evict::Pso,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -561,7 +561,13 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    pub(super) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        owner: Option<&Arc<super::make::Pending>>,
+        previous: Option<&HostPipeline>,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -755,11 +761,15 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
+        let (root, root_blob, blob_name) = if let Some(p) = previous {
+            (p.root.clone(), Vec::new(), Some(p.pso.blob_name()?))
+        } else {
+            match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+                Ok((root, blob)) => (root, blob, None),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    return None;
+                }
             }
         };
         let code = |i: usize| {
@@ -776,7 +786,10 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[first_bytes], "");
+            let name = blob_name.map_or_else(
+                || super::blobs::name("compute", &root_blob, &[first_bytes], ""),
+                str::to_owned,
+            );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -802,7 +815,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                pso,
+                pso: super::evict::Pso::new(pso, name, owner),
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -840,11 +853,9 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[first_bytes, pixel_bytes],
-                &state,
+            let name = blob_name.map_or_else(
+                || super::blobs::name("mesh triangles", &root_blob, &[first_bytes, pixel_bytes], &state),
+                str::to_owned,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -864,7 +875,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                pso,
+                pso: super::evict::Pso::new(pso, name, owner),
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -884,11 +895,14 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && previous.is_none_or(|p| p.rects) {
             match super::make::time_translation(|| larp_shader::emit::rect_list_gs(first_bytes, bytes[1])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
+        }
+        if previous.is_some_and(|p| p.rects != rect_gs.is_some()) {
+            return None;
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
@@ -955,18 +969,20 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut blob_name = blob_name.map_or_else(|| name(rect_gs.as_ref()), str::to_owned);
+        let mut made = make(&desc, &blob_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && rect_gs.is_some() && previous.is_none() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            blob_name = name(None);
+            made = make(&desc, &blob_name);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -991,7 +1007,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
-            pso,
+            pso: super::evict::Pso::new(pso, blob_name, owner),
             root,
             stages: bound,
             name: format!("{shaders:?}"),
