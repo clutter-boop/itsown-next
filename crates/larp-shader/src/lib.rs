@@ -20,7 +20,7 @@ pub mod spill;
 pub mod structure;
 
 pub use dxbc::{Container, FourCC, Part};
-pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use dxil::{DxilLayout, DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
@@ -31,6 +31,8 @@ pub enum ShaderError {
     NotDxbc,
     #[error("malformed shader: {0}")]
     Malformed(&'static str),
+    #[error("malformed shader: an abbreviation not defined (block {block}, abbreviation {id})")]
+    DxilAbbreviation { block: u64, id: u64 },
     #[error("GFX10 code at {offset:#x}: {reason}")]
     Isa { offset: usize, reason: &'static str },
     /// Valid code the translator cannot handle yet: an opcode name or a construct.

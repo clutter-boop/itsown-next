@@ -18,8 +18,7 @@
 pub enum ReadError {
     /// The stream ends inside something.
     Truncated,
-    /// Something the format does not allow (an abbreviation not defined, an
-    /// encoding that does not exist, a variable-width field too wide).
+    /// Something the format does not allow.
     Malformed(&'static str),
 }
 
@@ -70,13 +69,14 @@ pub struct Reader<'a> {
     info: Vec<(u64, Vec<Vec<Op>>)>,
     /// A block id that was announced and not yet entered or skipped.
     pending: Option<u64>,
+    pub(crate) undefined_abbreviation: Option<(u64, u64)>,
 }
 
 const END_BLOCK: u64 = 0;
 const ENTER_SUBBLOCK: u64 = 1;
 const DEFINE_ABBREV: u64 = 2;
 const UNABBREV_RECORD: u64 = 3;
-const BLOCKINFO: u64 = 0;
+pub(crate) const BLOCKINFO: u64 = 0;
 const BLOCKINFO_SETBID: u64 = 1;
 
 impl<'a> Reader<'a> {
@@ -89,6 +89,7 @@ impl<'a> Reader<'a> {
             scopes: vec![Scope { width: 2, abbrevs: Vec::new(), id: u64::MAX }],
             info: Vec::new(),
             pending: None,
+            undefined_abbreviation: None,
         }
     }
 
@@ -193,7 +194,10 @@ impl<'a> Reader<'a> {
                 }
                 id => {
                     let k = (id - 4) as usize;
-                    let abbrev = self.scope().abbrevs.get(k).cloned().ok_or(ReadError::Malformed("an abbreviation not defined"))?;
+                    let Some(abbrev) = self.scope().abbrevs.get(k).cloned() else {
+                        self.undefined_abbreviation = Some((self.scope().id, id));
+                        return Err(ReadError::Malformed("an abbreviation not defined"));
+                    };
                     return Ok(Entry::Record(self.abbreviated(&abbrev)?));
                 }
             }
@@ -488,6 +492,47 @@ mod tests {
         assert_eq!(r.next(), Ok(rec(40, &[u64::from(u32::MAX), 0, 1 << 40], None)));
         assert_eq!(r.next(), Ok(Entry::End));
         assert!(r.at_end());
+    }
+
+    #[test]
+    fn function_survey_reads_inherited_symbol_abbreviations() {
+        for nested in [false, true] {
+            let mut w = W::new();
+            let mut module = nested.then(|| w.enter(2, 8, 3));
+            let outer = if nested { 3 } else { 2 };
+            let info = w.enter(outer, BLOCKINFO, 2);
+            w.unabbrev(2, BLOCKINFO_SETBID, &[14]);
+            // First abbreviation of the value symbol table:
+            // [literal ENTRY, vbr id, array of char6].
+            w.put(2, 2);
+            w.vbr(4, 5);
+            w.put(1, 1);
+            w.vbr(1, 8);
+            w.put(0, 1);
+            w.put(2, 3);
+            w.vbr(8, 5);
+            w.put(0, 1);
+            w.put(3, 3);
+            w.put(0, 1);
+            w.put(4, 3);
+            w.exit(2, info);
+            let module = *module.get_or_insert_with(|| w.enter(2, 8, 3));
+            w.unabbrev(3, 8, &[0, 0, 1]);
+            let symbols = w.enter(3, 14, 4);
+            w.put(4, 4);
+            w.vbr(0, 8);
+            w.vbr(4, 6);
+            for c in [12, 0, 8, 13] {
+                w.put(c, 6);
+            }
+            w.exit(4, symbols);
+            w.exit(3, module);
+            let program = crate::DxilProgram {
+                kind: crate::ShaderKind::Compute, shader_model: (6, 6),
+                dxil_version: 0x106, bitcode: &w.bytes, prefix: &[], trailer: &[],
+            };
+            assert_eq!(program.functions(), Ok(vec![crate::dxil::Declared { name: "main".into(), body: false }]));
+        }
     }
 
     #[test]
