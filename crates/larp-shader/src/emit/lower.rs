@@ -71,6 +71,8 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// See [`super::HostShader::wave64`].
+    pub wave64: super::Wave64Cost,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -440,6 +442,9 @@ struct Lower<'a> {
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
+    /// The group barriers the lowering put in for a console wave of 64 in two host waves
+    /// (`Wave64Cost::barriers`), the console's own `s_barrier` not counted.
+    layer_barriers: u32,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
     /// here. See [`Self::gone`].
@@ -2806,6 +2811,7 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
+            layer_barriers: 0,
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
@@ -3535,7 +3541,12 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+            // (a group of more than one console wave counts its waves behind a barrier)
+            if self.s.lds_dwords > 0 {
+                self.layer_barriers += 1;
+            }
         }
+        let wave64 = self.wave64_cost();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3556,12 +3567,35 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            wave64,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    fn wave64_cost(&self) -> super::Wave64Cost {
+        use super::Wave64Form as F;
+        let form = if !self.x.native.wave64 || self.x.native.stage != HwStage::Cs {
+            F::None
+        } else if LANE_PAIRS.get() {
+            F::LanePairs
+        } else if self.local && self.local_any {
+            F::LocalAny
+        } else if self.local {
+            F::LocalWaves
+        } else if self.exchange.is_some() {
+            F::Exchange
+        } else if self.halves.is_some() {
+            F::Halves
+        } else if self.s.wave_size == Some(64) {
+            F::Host64
+        } else {
+            F::Free
+        };
+        super::Wave64Cost { form, barriers: if form == F::None { 0 } else { self.layer_barriers } }
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -5108,6 +5142,7 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
+        self.layer_barriers += 1;
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -6958,6 +6993,7 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
+            self.layer_barriers += 1;
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -7122,6 +7158,7 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
+        self.layer_barriers += 1;
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);

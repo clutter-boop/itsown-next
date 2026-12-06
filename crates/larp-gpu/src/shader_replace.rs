@@ -657,6 +657,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         .collect();
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
+    host.wave64 = larp_shader::emit::Wave64Cost::default();
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -740,6 +741,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],
+        wave64: larp_shader::emit::Wave64Cost::default(),
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
     };

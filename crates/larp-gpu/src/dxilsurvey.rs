@@ -40,6 +40,12 @@ struct Survey {
     waves: HashMap<(&'static str, bool), u64>,
     lane_bound: u64,
     lane_bound_examples: Vec<String>,
+    /// Wave-64 compute programs translated (or taken from the cache), each hash once: by the
+    /// form their lowering took for the host's waves, with the group barriers it added
+    /// (`larp_shader::emit::Wave64Cost`), and the programs with the most of them.
+    translated: std::collections::HashSet<String>,
+    forms: HashMap<&'static str, (u64, u64)>,
+    most_barriers: Vec<(u32, String)>,
     /// Shaders since the last line, and when it was written.
     since: u64,
     written: Option<Instant>,
@@ -124,6 +130,28 @@ pub(crate) fn seen(stage: &'static str, hash: &str, bytes: &[u8]) {
     }
 }
 
+/// Program `hash` was translated (or taken from the cache) to `host`.
+pub(crate) fn translated(hash: &str, host: &larp_shader::emit::HostShader) {
+    let w = host.wave64;
+    if !on() || w.form == larp_shader::emit::Wave64Form::None {
+        return;
+    }
+    let mut guard = SURVEY.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.get_or_insert_with(Survey::default);
+    if !s.translated.insert(hash.to_owned()) {
+        return;
+    }
+    s.since += 1;
+    let f = s.forms.entry(w.form.name()).or_default();
+    f.0 += 1;
+    f.1 += u64::from(w.barriers);
+    if w.barriers > 0 {
+        s.most_barriers.push((w.barriers, hash.to_owned()));
+        s.most_barriers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        s.most_barriers.truncate(8);
+    }
+}
+
 /// A GFX10 program's stage, in a word.
 fn stage_name(stage: larp_shader::HwStage) -> &'static str {
     use larp_shader::HwStage;
@@ -158,6 +186,10 @@ pub(crate) fn report() {
     let waves = sorted(
         s.waves.iter().map(|(&(stage, wide), &n)| (format!("{stage} wave{}", if wide { 64 } else { 32 }), n)).collect(),
     );
+    let mut forms: Vec<(&str, u64, u64)> = s.forms.iter().map(|(&k, &(n, b))| (k, n, b)).collect();
+    forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let forms: Vec<String> = forms.into_iter().map(|(k, n, b)| format!("{k} {n} ({b} layer barriers)")).collect();
+    let most: Vec<String> = s.most_barriers.iter().map(|(b, h)| format!("{h} {b}")).collect();
     let mut ops: Vec<(String, u64)> = Vec::new();
     let mut other: Vec<(String, u64, String)> = Vec::new();
     for (name, (n, examples)) in &s.names {
@@ -172,13 +204,16 @@ pub(crate) fn report() {
     tracing::info!(
         "DXIL survey: {} shaders read ({stages}); shader models: {models}; with the console's XDAT table: {}; not \
          read: {}; GFX10 programs by wave size: {waves}; wave-64 programs that read other lanes as the console's: {} \
-         (e.g. {}); declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
+         (e.g. {}); wave-64 compute programs translated, by how they run in the host's waves: {} (most \
+         layer barriers: {}); declaring DXIL's operations alone: {}; declarations other than DXIL's operations, by shaders: {}; \
          DXIL's operations by class, by shaders: {}",
         s.shaders,
         s.xdat,
         if unread.is_empty() { "none".to_owned() } else { unread },
         s.lane_bound,
         s.lane_bound_examples.join(" "),
+        if forms.is_empty() { "none".to_owned() } else { forms.join(", ") },
+        if most.is_empty() { "none".to_owned() } else { most.join(" ") },
         s.only_ops,
         if other.is_empty() { "none".to_owned() } else { other.join("; ") },
         sorted(ops),

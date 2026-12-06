@@ -956,12 +956,20 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
                 let by_address = host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY);
                 let constants = host.constant_reads.len();
                 let name = program(s.shader.stage, &s.shader.hash);
-                match (by_address, constants) {
-                    (false, 0) => name,
-                    (true, 0) => Cow::Owned(format!("{name} [by address]")),
-                    (false, n) => Cow::Owned(format!("{name} [{n} table constant views]")),
-                    (true, n) => Cow::Owned(format!("{name} [by address, {n} table constant views]")),
+                // And how a console wave of 64 runs in the host's waves, with the group
+                // barriers its lowering added (`larp_shader::emit::Wave64Cost`).
+                let mut tags = Vec::new();
+                if by_address {
+                    tags.push("by address".to_owned());
                 }
+                if constants > 0 {
+                    tags.push(format!("{constants} table constant views"));
+                }
+                let wave64 = host.wave64;
+                if wave64.form != larp_shader::emit::Wave64Form::None {
+                    tags.push(format!("wave64 {}, {} layer barriers", wave64.form.name(), wave64.barriers));
+                }
+                if tags.is_empty() { name } else { Cow::Owned(format!("{name} [{}]", tags.join(", "))) }
             })
             .collect();
         let text = match (p.compute, programs.is_empty()) {
