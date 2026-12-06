@@ -265,6 +265,7 @@ impl Pending {
     /// Makes the PSO alone again, with the same bindings and creation
     /// description as the pipeline whose state was evicted.
     pub(super) fn rebuild(&self, previous: &HostPipeline) -> Option<ID3D12PipelineState> {
+        let _watchdog = WatchdogWait::begin();
         let graphics = self.base.as_deref().unwrap_or(self).graphics.as_deref();
         let rebuilt = HostPipeline::new(&self.shaders, graphics, self.base.is_some(), None, Some(previous))?;
         let super::evict::Pso::Fixed(pso) = rebuilt.pso else { unreachable!() };
@@ -512,6 +513,25 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// Title threads waiting for a pipeline to be made or rebuilt.
+static WATCHDOG_WAITS: AtomicU64 = AtomicU64::new(0);
+
+struct WatchdogWait;
+
+impl WatchdogWait {
+    fn begin() -> Self {
+        WATCHDOG_WAITS.fetch_add(1, Ordering::Relaxed);
+        feeder();
+        Self
+    }
+}
+
+impl Drop for WatchdogWait {
+    fn drop(&mut self) {
+        WATCHDOG_WAITS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -556,7 +576,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
-    feeder();
+    let _watchdog = WatchdogWait::begin();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
         match episode.as_mut() {
@@ -695,7 +715,7 @@ fn feeder() {
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || WATCHDOG_WAITS.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || (HOLD.load(Ordering::Relaxed) && validating_hot())
                         || feeds_always())
