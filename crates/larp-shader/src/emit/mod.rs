@@ -193,6 +193,20 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether contiguous multi-dword raw buffer and table-constant loads are
+/// chunked into 4-dword `rawBufferLoad.f32` calls (`LARP_VECTOR_RAW_LOADS`,
+/// on by default; `0` restores 1-dword scalar loads).
+pub(crate) fn vector_raw_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_VECTOR_RAW_LOADS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
