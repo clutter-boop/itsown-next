@@ -1043,6 +1043,7 @@ const VIEW_MOST: usize = 64 * PAGE;
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
     let mut joined = 0;
+    let mut lifted = Vec::new();
     if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
         && at + size == base
         && size + len <= VIEW_MOST
@@ -1051,6 +1052,7 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
     {
         let (size, s) = (*size, s.clone());
         lift(physical, at);
+        lifted.push((at, size, s.clone()));
         (base, len, slice) = (at, len + size, s);
         joined += 1;
     }
@@ -1059,8 +1061,9 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         && Arc::ptr_eq(&s.section, &slice.section)
         && s.index == slice.index + len / PAGE
     {
-        let size = *size;
+        let (size, s) = (*size, s.clone());
         lift(physical, base + len);
+        lifted.push((base + len, size, s));
         len += size;
         joined += 1;
     }
@@ -1069,7 +1072,17 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
         // One placeholder under the view to be: `map` then maps at once.
         join(physical, base, len);
     }
-    map(physical, base, len, slice, fresh)
+    if map(physical, base, len, slice, fresh) {
+        return true;
+    }
+    // The joined view failed (its new pages' commit refused, with the
+    // system's commit at its limit, or no view): the neighbours taken away
+    // for it are mapped again as they were, their pages committed already,
+    // so only the title's new range fails.
+    for (at, size, s) in lifted {
+        map(physical, at, size, s, (at, at));
+    }
+    false
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
