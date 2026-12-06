@@ -1368,12 +1368,12 @@ pub fn on_report(report: fn()) {
 }
 
 /// What the runtime prints with each report in every build, release too
-/// (`larp-hle` gameinput's line).
-static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
+/// (`larp-hle`: gameinput and DirectStorage).
+static ON_EVERY_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// Sets what the runtime prints with each report, in every build.
+/// Adds to what the runtime prints with each report, in every build.
 pub fn on_every_report(report: fn()) {
-    let _ = ON_EVERY_REPORT.set(report);
+    ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
 /// What each of the layer's threads that does a frame's work beside the
@@ -5458,7 +5458,7 @@ fn relay_hand_back(back: &[Declared]) {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
-fn late_line(frames: f64) {
+fn late_line(frames: f64, r: [f64; 5]) {
     if !late() {
         return;
     }
@@ -5489,7 +5489,6 @@ fn late_line(frames: f64) {
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
         tracing::debug!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
              waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
@@ -10198,6 +10197,7 @@ impl HostList {
                 }
                 let heap = pass.heap.get();
                 let spans = crate::draw::State::run_heap_pass(heap, heap.host().unwrap(), None);
+                let recording = std::time::Instant::now();
                 let mut added = Vec::with_capacity(spans.len());
                 for (shadow, from, to) in spans.iter() {
                     let ask = Ask::sized(crate::askwhy::Who::HeapViews, to - from);
@@ -10208,6 +10208,7 @@ impl HostList {
                         added.push(Step::Refresh(shadow.clone(), *from as usize, len as usize, ask));
                     }
                 }
+                crate::draw::HEAP_PASS_COST[3].fetch_add(recording.elapsed().as_micros() as u64, Ordering::Relaxed);
                 (at, added)
             })
             .collect();
@@ -11528,7 +11529,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
+        let size = crate::vmcalls::timed_query(|| unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) });
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
@@ -12297,7 +12298,7 @@ impl Meter {
                 r[7],
             );
         }
-        late_line(frames);
+        late_line(frames, crate::queue::lock_report(frames));
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -12375,6 +12376,16 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let [discovery, full_passes, full_us, submitting] =
+            crate::draw::HEAP_PASS_COST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let ms_frame = |us| us as f64 / 1e3 / frames;
+        tracing::info!(
+            "heap pass cost per frame: {picked:.2} passes, {picked_ms:.3} ms in passes ({:.3} ms through span discovery, \
+             {full_passes} full passes this window took {:.3} ms/frame); {:.3} ms recording span uses after submit-side passes; \
+             {picked_views:.0} slots looked at, {picked_copies:.0} host-copy spans",
+            ms_frame(discovery), ms_frame(full_us), ms_frame(submitting),
+        );
+        crate::copyback::readbacks::capacity_line(frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -12382,6 +12393,7 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        crate::vmcalls::tail_line(frames);
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -12499,7 +12511,8 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::dxilsurvey::report();
-            if let Some(report) = ON_EVERY_REPORT.get() {
+            let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for report in reports {
                 report();
             }
             #[cfg(feature = "diagnostics")]

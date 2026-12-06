@@ -3,7 +3,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -79,7 +82,7 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// Who waits to take [`RELEASING`] ([`RELEASE_WAITED`]'s places).
+/// Who takes [`RELEASING`] ([`RELEASE_LOCKS`]'s places).
 #[derive(Clone, Copy)]
 pub(crate) enum Releaser {
     /// The title's queue calls: a submission, a wait, the release of a
@@ -98,22 +101,96 @@ pub(crate) enum Releaser {
     Watcher = 4,
 }
 
-/// Since the last frame-rate line: microseconds spent waiting to take
-/// [`RELEASING`], by [`Releaser`].
-static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Acquisitions, total wait and hold, and longest wait and hold, in
+/// nanoseconds. Short uncontended acquisitions would round down in
+/// microseconds. The totals add time on different threads, not time on
+/// the frame's critical path.
+struct LockTimes([AtomicU64; 5]);
+impl LockTimes {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 5])
+    }
 
-/// [`RELEASING`], taken for `by`, its wait counted.
-fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, Vec<usize>> {
-    let waiting = std::time::Instant::now();
-    let one = lock(&RELEASING);
-    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-    one
+    fn take(&self) -> [u64; 5] {
+        self.0.each_ref().map(|x| x.swap(0, Ordering::Relaxed))
+    }
+}
+static RELEASE_LOCKS: [LockTimes; 5] = [const { LockTimes::new() }; 5];
+static HELD_LOCK: LockTimes = LockTimes::new();
+
+/// The original guard's lifetime, with a clock at each side of the
+/// acquisition and one just before unlocking. A release pass can hold
+/// both locks while it sends work or waits for the card: their hold
+/// times overlap. Publish only after unlocking, so the counters do not
+/// make a waiter stand at this lock while they are updated.
+struct TimedLock<'a, T> {
+    guard: Option<MutexGuard<'a, T>>,
+    acquired: Instant,
+    wait_ns: u64,
+    times: &'static LockTimes,
 }
 
-/// For the frame-rate line: [`RELEASE_WAITED`] since the last one, and
-/// zeroed.
-pub(crate) fn release_waited() -> [u64; 5] {
-    RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
+impl<'a, T> TimedLock<'a, T> {
+    fn lock(mutex: &'a Mutex<T>, times: &'static LockTimes) -> Self {
+        let started = Instant::now();
+        let guard = lock(mutex);
+        let acquired = Instant::now();
+        Self { guard: Some(guard), acquired, wait_ns: (acquired - started).as_nanos() as u64, times }
+    }
+}
+
+impl<T> Deref for TimedLock<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.guard.as_deref().unwrap()
+    }
+}
+
+impl<T> DerefMut for TimedLock<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_deref_mut().unwrap()
+    }
+}
+
+impl<T> Drop for TimedLock<'_, T> {
+    fn drop(&mut self) {
+        let held = self.acquired.elapsed().as_nanos() as u64;
+        drop(self.guard.take());
+        let [n, wait, hold, max_wait, max_hold] = &self.times.0;
+        n.fetch_add(1, Ordering::Relaxed);
+        wait.fetch_add(self.wait_ns, Ordering::Relaxed);
+        hold.fetch_add(held, Ordering::Relaxed);
+        max_wait.fetch_max(self.wait_ns, Ordering::Relaxed);
+        max_hold.fetch_max(held, Ordering::Relaxed);
+    }
+}
+
+fn releasing(by: Releaser) -> TimedLock<'static, Vec<usize>> {
+    TimedLock::lock(&RELEASING, &RELEASE_LOCKS[by as usize])
+}
+
+fn held_lock(mutex: &Mutex<VecDeque<Held>>) -> TimedLock<'_, VecDeque<Held>> {
+    TimedLock::lock(mutex, &HELD_LOCK)
+}
+
+/// For the frame-rate line, take completed blocking acquisitions only:
+/// the watcher and stall report's nonblocking looks are not queue work.
+/// Return the waits by caller as well for the existing settles report.
+pub(crate) fn lock_report(frames: f64) -> [f64; 5] {
+    let releases = RELEASE_LOCKS.each_ref().map(LockTimes::take);
+    let [rn, rw, rh, rmw, rmh] = releases.iter().fold([0; 5], |a, row| [
+        a[0] + row[0], a[1] + row[1], a[2] + row[2], a[3].max(row[3]), a[4].max(row[4]),
+    ]);
+    let [hn, hw, hh, hmw, hmh] = HELD_LOCK.take();
+    let ms = |ns| ns as f64 / 1e6;
+    let per = |ns| ms(ns) / frames;
+    tracing::info!(
+        "queue locks: RELEASING {rn} takes, {:.3} ms wait/frame (max {:.3} ms), {:.3} ms held/frame (max {:.3} ms); \
+         held queues {hn} takes, {:.3} ms wait/frame (max {:.3} ms), {:.3} ms held/frame (max {:.3} ms)",
+        per(rw), ms(rmw), per(rh), ms(rmh), per(hw), ms(hmw), per(hh), ms(hmh),
+    );
+    releases.map(|row| per(row[1]))
 }
 
 /// Whether a queue stands at a wait for a memory value that is not met
@@ -230,7 +307,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let first = if held_lock(&queue(this).held).is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -290,7 +367,7 @@ fn submit_cut(this: This, lists: &[This]) {
             );
         }
         {
-            let mut held = lock(&queue(this).held);
+            let mut held = held_lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push_back(Held::Run(taken, order, [0; 2]));
@@ -312,7 +389,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if this.is_null() {
         return false;
     }
-    let mut held = lock(&queue(this).held);
+    let mut held = held_lock(&queue(this).held);
     if held.is_empty() {
         return false;
     }
@@ -346,7 +423,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let mut held = held_lock(held);
             loop {
                 let met = match held.front() {
                     None => break,
@@ -797,7 +874,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
-            let mut held = lock(&queue(this).held);
+            let mut held = held_lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
                 held.push_back(Held::Wait(fence as usize, value));

@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -304,10 +305,17 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
 }
 
-/// The title polls this (entry 0, a `Sleep(1)` loop) and never
-/// reads the result itself.
+/// The title polls this (entry 0, a `Sleep(1)` loop) and never reads the
+/// result itself. Only a pending answer makes the title spin again;
+/// successful checks and checks that find a failure end the loop.
+static PENDING_POLLS: AtomicU64 = AtomicU64::new(0);
+
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
-    status_result(this, index) != E_PENDING
+    let pending = status_result(this, index) == E_PENDING;
+    if pending {
+        PENDING_POLLS.fetch_add(1, Ordering::Relaxed);
+    }
+    !pending
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -486,16 +494,36 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The first start attempt after a worker comes back from `work.wait`:
+/// with a read to run, or without one (all taken, staging full, or a
+/// wake without a notification). Neither the first attempt on entering
+/// the worker nor the one it makes after finishing a read is a wake.
+static WAKES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Passes over the lane map, and lanes visited in them, since the last
+/// report. The second pass looks at the whole map again even when only
+/// one lane belongs to the class picked by the first. Count that work
+/// also when the read found by the two passes cannot get staging space.
+static LANE_PASSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LANE_VISITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     // The host priority this thread runs at now ([`run_at`]).
     let mut at = THREAD_PRIORITY_NORMAL;
+    let mut woke = false;
     loop {
-        let Some(mut job) = lanes.start() else {
+        let job = lanes.start();
+        if woke {
+            WAKES[usize::from(job.is_none())].fetch_add(1, Ordering::Relaxed);
+        }
+        let Some(mut job) = job else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            woke = true;
             continue;
         };
+        woke = false;
         drop(lanes);
         run_at(&mut at, job.class);
         stats::started(job.queued);
@@ -569,8 +597,13 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        let count = self.lanes.len() as u64;
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
+        LANE_PASSES[0].fetch_add(1, Ordering::Relaxed);
+        LANE_VISITS[0].fetch_add(count, Ordering::Relaxed);
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        LANE_PASSES[1].fetch_add(1, Ordering::Relaxed);
+        LANE_VISITS[1].fetch_add(count, Ordering::Relaxed);
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
@@ -761,6 +794,36 @@ impl Request {
     }
 }
 
+/// An empty scan, a miss after looking at entries, or a hit. The entries
+/// counted include non-reads in the unsubmitted command lists, but not
+/// submitted status entries, which the scan does not walk.
+static DEST_ASKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DEST_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Wall nanoseconds waiting for the scheduler, walking its entries, and
+/// both together (sum and max of individual asks). The pager calls with
+/// its allocator locked, so the last pair measures how much that lock
+/// is held on the scheduler's account, not the entire allocator hold.
+static DEST_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn scan_destinations(lanes: &HashMap<u64, Lane>, at: usize, len: usize) -> (bool, u64) {
+    let end = at.saturating_add(len.max(1));
+    let mut entries = 0;
+    let mut meets = |d: Option<(usize, usize)>| {
+        entries += 1;
+        d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)))
+    };
+    let hit = lanes.values().any(|l| {
+        l.unsubmitted.iter().any(|c| {
+            meets(match c {
+                Command::Read(r, _) => r.address_destination(),
+                Command::Status(_) => None,
+            })
+        }) || l.reads.iter().any(|r| meets(r.1.address_destination()))
+            || l.running.values().any(|&d| meets(d))
+    });
+    (hit, entries)
+}
+
 /// Whether a read the layer serves, enqueued and not finished or dropped,
 /// writes title memory in `[at, at + len)` by address: the streaming
 /// allocator's question before it hands a released block out again
@@ -769,14 +832,21 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
+    let began = Instant::now();
     let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    let locked = Instant::now();
+    let (hit, entries) = scan_destinations(&lanes.lanes, at, len);
+    let scanned = Instant::now();
+    drop(lanes);
+    let wait = locked.duration_since(began).as_nanos() as u64;
+    let scan = scanned.duration_since(locked).as_nanos() as u64;
+    DEST_ASKS[if hit { 2 } else { usize::from(entries != 0) }].fetch_add(1, Ordering::Relaxed);
+    DEST_ENTRIES.fetch_add(entries, Ordering::Relaxed);
+    DEST_NS[0].fetch_add(wait, Ordering::Relaxed);
+    DEST_NS[1].fetch_add(scan, Ordering::Relaxed);
+    DEST_NS[2].fetch_add(wait + scan, Ordering::Relaxed);
+    DEST_NS[3].fetch_max(wait + scan, Ordering::Relaxed);
+    hit
 }
 
 // Request options.
@@ -1366,10 +1436,78 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     missing::<11> as *const (),   // 0x58 (2020: queue info)
 ]);
 
+/// Totals since the last frame report, not per-frame averages. Nothing
+/// here takes a scheduler or allocator lock; counts updated together
+/// may straddle a report boundary.
+fn report_counters() {
+    let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+    let [wake_job, wake_idle] = WAKES.each_ref().map(take);
+    let [class_pass, lane_pass] = LANE_PASSES.each_ref().map(take);
+    let [class_visits, lane_visits] = LANE_VISITS.each_ref().map(take);
+    let [empty, miss, hit] = DEST_ASKS.each_ref().map(take);
+    let entries = take(&DEST_ENTRIES);
+    let [wait, scan, held, longest] = DEST_NS.each_ref().map(take);
+    let pending = take(&PENDING_POLLS);
+    let zeroes = super::waits::take_zero_sleeps();
+    let zeroes = if zeroes.is_empty() { "none" } else { &zeroes };
+    tracing::info!(
+        "dstorage and title polls since the last report: worker wakes {wake_job} with a job, {wake_idle} without; \
+         class scans {class_pass} ({class_visits} lanes), repeated lane scans {lane_pass} ({lane_visits} lanes); \
+         destination scans {empty} empty, {miss} misses, {hit} hits ({entries} entries looked at), \
+         allocator locked for {held} ns (scheduler wait {wait} ns, scan {scan} ns, longest ask {longest} ns); \
+         pending IsComplete polls {pending}; Sleep(0) yields by return offset (fence poll candidates): {zeroes}"
+    );
+}
+
 pub(crate) fn module() -> HleModule {
+    larp_gpu::on_every_report(report_counters);
     HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_scans_count_entries_until_the_first_match() {
+        let mut lanes = HashMap::from([(1, Lane::new(0, 8))]);
+        assert_eq!(scan_destinations(&lanes, 0x1000, 1), (false, 0));
+        let lane = lanes.get_mut(&1).unwrap();
+        let read = |at: usize| Request {
+            options: 0,
+            destination: at as *mut c_void,
+            _page_offset: 0,
+            destination_size: 0x100,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 0,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        lane.unsubmitted.push(Command::Read(read(0x1000), None));
+        lane.reads.push_back((1, read(0x2000), Stamp::now(), None));
+        lane.running.insert(2, Some((0x3000, 0x100)));
+        assert_eq!(scan_destinations(&lanes, 0x10ff, 1), (true, 1));
+        assert_eq!(scan_destinations(&lanes, 0x2000, 1), (true, 2));
+        assert_eq!(scan_destinations(&lanes, 0x3000, 1), (true, 3));
+        assert_eq!(scan_destinations(&lanes, 0x3100, 1), (false, 3));
+    }
+
+    #[test]
+    fn only_pending_status_checks_count_as_poll_passes() {
+        let array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING), AtomicI32::new(S_OK)]) },
+        ).cast();
+        assert!(!is_complete(array, 0));
+        assert!(is_complete(array, 1));
+        assert!(is_complete(array, 2));
+        assert_eq!(PENDING_POLLS.swap(0, Ordering::Relaxed), 1);
+        release(array);
     }
 }

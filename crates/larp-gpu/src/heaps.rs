@@ -105,16 +105,15 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Heaps installed and removed since the last pool report.
+    made: u64,
+    released: u64,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: Mutex<[Pool; 4]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), refused: false, made: 0, released: 0 } }; 4]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -214,6 +213,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    pool.made += 1;
     Some((heap, number, 0))
 }
 
@@ -246,6 +246,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+            pool.released += 1;
             pool.heaps[heap].take()
         } else {
             None
@@ -447,10 +448,32 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
-/// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+/// For the line of `crate::made`: the allocator keeps one fully empty
+/// heap of each kind for reuse. Count those retained whole, not free
+/// pieces in heaps that still have live buffers. Take both occupancy and
+/// churn under the existing census lock, and let go before logging.
+pub(crate) fn report() -> [u64; 5] {
+    let (heaps, upload, readback) = {
+        let mut pools = pools();
+        let mut heaps: u64 = 0;
+        let rows = pools.each_mut().map(|p| {
+            let (mut live, mut empty) = (0u64, 0u64);
+            for h in p.heaps.iter().flatten() {
+                live += 1;
+                empty += u64::from(h.empty());
+            }
+            heaps += live;
+            (live, empty, std::mem::take(&mut p.made), std::mem::take(&mut p.released))
+        });
+        (heaps, rows[Kind::Upload as usize], rows[Kind::ReadBack as usize])
+    };
+    let (un, ue, um, ur) = upload;
+    let (rn, re, rm, rr) = readback;
+    tracing::info!(
+        "placed buffer heaps: upload {ue}/{un} empty ({} MiB retained empty), {um} made, {ur} released; \
+         readback {re}/{rn} empty ({} MiB retained empty), {rm} made, {rr} released",
+        ue * (HEAP >> 20), re * (HEAP >> 20),
+    );
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
