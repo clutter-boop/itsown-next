@@ -304,6 +304,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     for n in s.lds_meetings {
         word(&mut out, n);
     }
+    word(&mut out, s.wave64.form.index());
+    word(&mut out, s.wave64.barriers);
     for n in s.memory_sites {
         word(&mut out, n);
     }
@@ -393,6 +395,10 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let half_accesses = r.word()?;
     let lds_meetings = [r.word()?, r.word()?];
+    let wave64 = larp_shader::emit::Wave64Cost {
+        form: larp_shader::emit::Wave64Form::from_index(r.word()?)?,
+        barriers: r.word()?,
+    };
     let memory_sites = [r.word()?, r.word()?];
     let n = r.word()? as usize;
     let mut constant_reads = Vec::with_capacity(n.min(256));
@@ -417,6 +423,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_views,
         half_accesses,
         lds_meetings,
+        wave64,
         memory_sites,
         constant_reads,
         slot_views,
