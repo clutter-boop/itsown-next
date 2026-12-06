@@ -188,6 +188,15 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash.to_owned(), stage))
 }
 
+/// Whether a replacement's own interface names the directory. The host
+/// signature can still declare it when only the translation used it.
+pub(crate) fn binds_title_directory(hash: &str, stage: &str) -> bool {
+    let slot = u32::from(larp_shader::emit::SLOT_MEMORY);
+    file(hash, stage).is_some_and(|f| {
+        f.bindings.iter().any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&slot))
+    })
+}
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
@@ -742,6 +751,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_accesses: 0,
         lds_meetings: [0; 2],
         wave64: larp_shader::emit::Wave64Cost::default(),
+        memory_sites: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
     };

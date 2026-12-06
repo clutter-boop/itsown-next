@@ -952,19 +952,31 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             .stages
             .iter()
             .map(|s| {
-                let host = &s.translated().host;
-                let by_address = host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY);
-                let constants = host.constant_reads.len();
+                let translated = s.translated();
+                let host = &translated.host;
                 let name = program(s.shader.stage, &s.shader.hash);
-                // And how a console wave of 64 runs in the host's waves, with the group
-                // barriers its lowering added (`larp_shader::emit::Wave64Cost`).
+                let constants = host.constant_reads.len();
+                if translated.replaced {
+                    let directory = if crate::shader_replace::binds_title_directory(&s.shader.hash, s.shader.stage) {
+                        ", binds by-address directory"
+                    } else {
+                        ""
+                    };
+                    return Cow::Owned(match constants {
+                        0 => format!("{name} [replacement{directory}]"),
+                        n => format!("{name} [replacement{directory}, {n} translated table constant views]"),
+                    });
+                }
                 let mut tags = Vec::new();
-                if by_address {
-                    tags.push("by address".to_owned());
+                let [sites, loops] = host.memory_sites;
+                if sites > 0 {
+                    tags.push(format!("by address: {sites} sites, {loops} in loops"));
                 }
                 if constants > 0 {
                     tags.push(format!("{constants} table constant views"));
                 }
+                // And how a console wave of 64 runs in the host's waves, with the group
+                // barriers its lowering added (`larp_shader::emit::Wave64Cost`).
                 let wave64 = host.wave64;
                 if wave64.form != larp_shader::emit::Wave64Form::None {
                     tags.push(format!("wave64 {}, {} layer barriers", wave64.form.name(), wave64.barriers));

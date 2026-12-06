@@ -339,6 +339,10 @@ pub struct HostShader {
     /// How a console wave-64 compute program runs on a host of 32-lane waves, and the group
     /// barriers the lowering added for it ([`Wave64Cost`]), for the log.
     pub wave64: Wave64Cost,
+    /// Static sites where the translation emits a title-memory directory lookup, and how
+    /// many are in cycles of its lowered console control flow. A wide scalar load may
+    /// emit more than one lookup. These are not counts of executions on the card.
+    pub memory_sites: [u32; 2],
     /// The tables' constant views the program reads, each one it loads from
     /// a fixed place in a table ([`SLOT_TABLES`]): root parameter, dword of
     /// the view in its table, the end of the bytes it reads there at
@@ -457,6 +461,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
         wave64: Wave64Cost::default(),
+        memory_sites: [0; 2],
     })
 }
 
@@ -1070,6 +1075,7 @@ fn emit_program(
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         wave64: l.wave64,
+        memory_sites: l.memory_sites,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };

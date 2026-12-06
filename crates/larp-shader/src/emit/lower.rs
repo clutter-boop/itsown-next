@@ -15,7 +15,7 @@ use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
@@ -73,6 +73,8 @@ pub(crate) struct Lowered {
     pub lds_meetings: [u32; 2],
     /// See [`super::HostShader::wave64`].
     pub wave64: super::Wave64Cost,
+    /// See [`super::HostShader::memory_sites`].
+    pub memory_sites: [u32; 2],
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -294,6 +296,8 @@ struct Lower<'a> {
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
     constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
+    /// Directory lookups emitted so far, by console block; empty until the first one.
+    memory_lookups: Vec<u32>,
     /// Table entries (root parameter, entry) whose word the code takes as
     /// a view's slot alone, as lowered so far: a handle that does not take
     /// a list's word either way ([`Self::listed`]) was made of it; every
@@ -553,6 +557,72 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
         if !changed {
             return entry.into_iter().map(Option::flatten).collect();
         }
+    }
+}
+
+/// Count emitted directory lookups in all reachable blocks and on cycles.
+/// Visiting predecessors in reverse postorder gives one strongly connected
+/// component at a time; a path that leaves a loop and cannot get back to it
+/// is not part of it, even if it lies between its header and a back edge.
+fn memory_sites(blocks: &[Block], order: &[usize], lookups: &[u32]) -> [u32; 2] {
+    if lookups.is_empty() {
+        return [0; 2];
+    }
+    let mut unassigned = vec![false; blocks.len()];
+    for &b in order {
+        unassigned[b] = true;
+    }
+    let mut stack = Vec::new();
+    let mut in_loops = 0;
+    for &b in order {
+        if !std::mem::take(&mut unassigned[b]) {
+            continue;
+        }
+        stack.push(b);
+        let mut sites = 0;
+        let mut cyclic = blocks[b].preds.contains(&b);
+        while let Some(q) = stack.pop() {
+            sites += lookups[q];
+            for &pred in &blocks[q].preds {
+                if std::mem::take(&mut unassigned[pred]) {
+                    cyclic = true;
+                    stack.push(pred);
+                }
+            }
+        }
+        if cyclic {
+            in_loops += sites;
+        }
+    }
+    [lookups.iter().sum(), in_loops]
+}
+
+#[cfg(test)]
+mod memory_site_tests {
+    use super::*;
+
+    #[test]
+    fn counts_cycles_not_entrances_or_exits() {
+        let exits = [
+            Exit::Jump(1),
+            Exit::Branch { taken: 2, not_taken: 4 },
+            Exit::Branch { taken: 3, not_taken: 4 },
+            Exit::Jump(1),
+            Exit::Branch { taken: 4, not_taken: 5 },
+            Exit::End,
+            Exit::Jump(4),
+        ];
+        let mut blocks: Vec<_> = exits.into_iter().map(|exit| Block {
+            offset: 0, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit,
+        }).collect();
+        for (b, exit) in exits.into_iter().enumerate() {
+            for s in exit.successors() {
+                blocks[s].preds.push(b);
+            }
+        }
+        let order = crate::ir::reverse_postorder(&blocks);
+        assert_eq!(memory_sites(&blocks, &order, &[2, 0, 3, 1, 5, 7, 0]), [18, 9]);
+        assert_eq!(memory_sites(&blocks, &order, &[]), [0, 0]);
     }
 }
 
@@ -2712,6 +2782,7 @@ impl<'a> Lower<'a> {
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
+            memory_lookups: Vec::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
@@ -3568,6 +3639,7 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             wave64,
+            memory_sites: memory_sites(&p.blocks, &order, &self.memory_lookups),
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
@@ -4148,6 +4220,10 @@ impl<'a> Lower<'a> {
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        if self.memory_lookups.is_empty() {
+            self.memory_lookups.resize(self.x.p.blocks.len(), 0);
+        }
+        self.memory_lookups[self.cur_ir] += 1;
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
