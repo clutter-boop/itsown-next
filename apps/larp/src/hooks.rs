@@ -1648,8 +1648,8 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
 static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `desc_view_pool_free(slot)`: the layer is told that the
-/// slot is no texture's any more; the slot's record is made to read as no
-/// view and the slot is held back from the title's pool until no list in
+/// slot is no texture's any more; the record is cleared except for indexed
+/// buffer views, and the slot is held back from the title's pool until no list in
 /// flight can name it, when the function as it was pushes it
 /// (`larp_gpu::slotfree`); then the layer is told that the slot holds no
 /// view (`larp_gpu::descriptor`). The function's `rax` was its

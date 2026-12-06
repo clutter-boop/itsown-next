@@ -259,12 +259,8 @@ pub fn view_slot_freeing(handle: u64) {
 /// The title gave the view slot at `handle` back to its pool of single
 /// views (`desc_view_pool_free`), with no device call, and the first word
 /// of the slot's record, where our tag is, was cleared for it
-/// (`crate::slotfree`, which holds the slot back from the pool and lets the
-/// title's function store the free list's link there later). The record
-/// names no view from there on ([`view`]), and this is the only word of
-/// it: what keeps, from pass to pass, what a slot
-/// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// (except for indexed buffer views, which keep the record until the
+/// slot returns to the pool). Tell the indexed heap pass the slot changed.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
@@ -274,24 +270,45 @@ pub fn view_slot_freed(handle: u64) {
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to
-/// the title's pool: a host slot that still holds a host resource is made
-/// from its record, which names no view (null), and lets the resource go.
+/// the title's pool: clear a retained buffer record, and make the host slot
+/// null if it tracked a buffer view or still holds a host resource.
 /// The lists that could pick the slot by an index have run by then, which
 /// is all the slot held the resource for, and no view is written in it
-/// until the pool has it again. A slot that showed a texture of
-/// `crate::texevents`' registry was made so just before
-/// (`crate::texevents::slot_returning`); this is for every other: without
-/// it a slot that showed a texture object held it until the pool handed the
-/// slot out again. The title releases every render-size target at a change
-/// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
-pub(crate) fn view_slot_returning(handle: u64) {
+/// until the pool has it again. End a registry texture's hold first
+/// (`crate::texevents::slot_returning`), then clear any other host view:
+/// a texture object would otherwise stay held until the pool handed this
+/// slot out again.
+pub(crate) fn view_slot_returning(handle: u64, kept_buffer: bool) {
+    if kept_buffer {
+        clear_freed_view_record(handle, false);
+    }
+    crate::texevents::slot_returning(handle);
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        if kept_buffer {
+            // A buffer left for the heap pass has no host resource yet,
+            // but its slot and stride still need to leave the buffer set.
+            host.mirror(index, handle, true);
+        } else if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
+}
+
+/// Clear the title's tag while no host making can read the slot, unless
+/// an indexed buffer view must still be visible to the heap pass. Returns
+/// true if the record must instead be cleared when the slot returns.
+pub(crate) fn clear_freed_view_record(handle: u64, keep_buffer: bool) -> bool {
+    apart_from_makings(handle, || {
+        if keep_buffer && view(handle).as_ref().and_then(host::view_stride).is_some() {
+            return true;
+        }
+        let _writing = writing(handle);
+        // SAFETY: the title gave up this slot and its pool has not yet taken it back.
+        unsafe { (handle as *mut u32).write_unaligned(0) };
+        false
+    })
 }
 
 /// Makes the host slot for the record at `handle` again, whatever it was
@@ -1731,6 +1748,33 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
 #[cfg(test)]
 mod tests {
     use super::{SAMPLERS, copy};
+
+    #[test]
+    fn indexed_buffer_record_survives_a_free_until_the_slot_returns() {
+        use super::{
+            clear_freed_view_record, constant_words, placed_words, read_record, shape_number, view_slot_returning, write_words,
+        };
+
+        let mut record = [0u32; 8];
+        let handle = record.as_mut_ptr() as u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // buffer dimension
+        let shape = shape_number((false, resource, [0; 14])).unwrap();
+        let [i, generation] = placed_words(shape, 0x1000);
+        write_words(handle, i, generation, Some([0; 5]));
+        let before = read_record::<8>(handle);
+
+        let kept = clear_freed_view_record(handle, true);
+        assert!(kept);
+        assert_eq!(read_record::<8>(handle), before);
+        view_slot_returning(handle, kept);
+        assert_eq!(read_record::<3>(handle), [0, i, generation]);
+
+        let [i, generation] = constant_words(0x1000, 256).unwrap();
+        write_words(handle, i, generation, Some([0; 5]));
+        assert!(!clear_freed_view_record(handle, true));
+        assert_eq!(read_record::<3>(handle), [0, i, generation]);
+    }
 
     #[test]
     fn copy_ranges_skips_empty_ranges_and_stops_at_end_of_destination() {
