@@ -10,8 +10,10 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -629,8 +631,39 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+/// The mapping table is held across the OS map and first-commit calls.
+/// Count the whole hold so the memory line can distinguish a slow commit
+/// from other work that also excludes every user of the table.
+struct PhysicalGuard {
+    lock: Option<MutexGuard<'static, Physical>>,
+    acquired: Instant,
+}
+
+impl Deref for PhysicalGuard {
+    type Target = Physical;
+
+    fn deref(&self) -> &Physical {
+        self.lock.as_deref().unwrap()
+    }
+}
+
+impl DerefMut for PhysicalGuard {
+    fn deref_mut(&mut self) -> &mut Physical {
+        self.lock.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for PhysicalGuard {
+    fn drop(&mut self) {
+        let held = self.acquired.elapsed();
+        drop(self.lock.take());
+        larp_gpu::title_physical_lock(held.as_nanos() as u64);
+    }
+}
+
+fn physical() -> PhysicalGuard {
+    let lock = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    PhysicalGuard { lock: Some(lock), acquired: Instant::now() }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -709,11 +742,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// `LARP_XMEM_COMMIT_ON_MAP=1`: every allocation of physical pages is a
+/// On by default (`LARP_XMEM_COMMIT_ON_MAP=0` turns it off; any other
+/// value, or none, leaves it on): every allocation of physical pages is a
 /// reserved section whose pages are committed when a view first shows them
 /// ([`commit`]), as the alias pool's are never and as the fallback for a
 /// section that cannot be committed whole already does; off, a section is
-/// committed whole when the title allocates it.
+/// committed whole when the title allocates it. The `=0` is the escape
+/// hatch for a run whose mappings fail at their first commit (below).
 ///
 /// Why: a pagefile-backed section committed whole is charged to the
 /// system's commit for every byte at once, whether the title ever maps the
@@ -732,17 +767,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// `VirtualAlloc` per new view while it holds the mapping table (pages
 /// already committed are skipped by their bits, so only first mappings pay).
 /// A commit refused then (the system's commit at its limit) fails that
-/// mapping call where today the title's allocation would have failed at
+/// mapping call where, off, the title's allocation would have failed at
 /// start; `commit` says so with the system's figures. Nothing is
 /// decommitted: a mapped section's pages cannot be given back through a
 /// view, so this saves the pages never mapped, not those mapped once.
-fn commit_on_map() -> bool {
+pub fn commit_on_map() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_XMEM_COMMIT_ON_MAP").is_ok_and(|v| v.trim() == "1");
+        let on = !std::env::var("LARP_XMEM_COMMIT_ON_MAP").is_ok_and(|v| v.trim() == "0");
         if on {
             tracing::info!(
-                "LARP_XMEM_COMMIT_ON_MAP=1: physical pages are reserved sections, each page committed when it is first mapped"
+                "physical pages: reserved sections, each page committed when it is first mapped (on by default; \
+                 LARP_XMEM_COMMIT_ON_MAP=0 turns it off)"
             );
         }
         on
@@ -1269,15 +1305,22 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
+    let began = Instant::now();
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let mapped = unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    // Read the error before the timing or accounting can make another host call.
+    let error = mapped.is_null().then(std::io::Error::last_os_error);
+    let ns = began.elapsed().as_nanos() as u64;
+    if error.is_none() {
         // Counted once per page: two views committing the same page at
         // once both commit it, and only the one that sets its bit counts it.
         let fresh = pages.filter(|&i| committed[i / 64].fetch_or(1 << (i % 64), Release) >> (i % 64) & 1 == 0).count();
         larp_gpu::title_physical_pages(0, (fresh * PAGE) as i64);
+        larp_gpu::title_physical_commit((fresh * PAGE) as u64, ns, false);
         return true;
     }
-    let error = std::io::Error::last_os_error();
+    larp_gpu::title_physical_commit(0, ns, true);
+    let error = error.unwrap();
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,

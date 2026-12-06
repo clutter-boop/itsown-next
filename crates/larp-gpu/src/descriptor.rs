@@ -1683,24 +1683,17 @@ pub(crate) extern "system" fn copy(
     };
     // Each range as (start, count); a null size array means one descriptor
     // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| {
+        (0..n as usize).map(move |i| {
+            // SAFETY: the title passes `n` starts and sizes (or null sizes).
+            unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+        })
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes);
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -1733,6 +1726,52 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const RtvRecord).read_unaligned() };
     (record.tag == tag).then_some(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SAMPLERS, copy};
+
+    #[test]
+    fn copy_ranges_skips_empty_ranges_and_stops_at_end_of_destination() {
+        let source = [[1u64; 2], [2; 2], [3; 2]];
+        let mut dest = [[0u64; 2]; 4];
+        let at = dest.as_mut_ptr();
+        let dst_starts = [at as u64, at.wrapping_add(1) as u64];
+        let dst_sizes = [0u32, 2];
+        let src_starts = [0, source.as_ptr() as u64];
+        let src_sizes = [0u32, 3];
+        copy(
+            std::ptr::null(),
+            2,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            2,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            SAMPLERS,
+        );
+        assert_eq!(dest, [[0; 2], [1; 2], [2; 2], [0; 2]]);
+    }
+
+    #[test]
+    fn copy_ranges_treats_null_sizes_as_single_descriptors() {
+        let source = [[1u64; 2], [2; 2]];
+        let mut dest = [[0u64; 2]; 3];
+        let dst_starts = [dest.as_mut_ptr().wrapping_add(2) as u64, dest.as_mut_ptr() as u64];
+        let src_starts = [source.as_ptr() as u64, source.as_ptr().wrapping_add(1) as u64];
+        copy(
+            std::ptr::null(),
+            2,
+            dst_starts.as_ptr(),
+            std::ptr::null(),
+            2,
+            src_starts.as_ptr(),
+            std::ptr::null(),
+            SAMPLERS,
+        );
+        assert_eq!(dest, [[2; 2], [0; 2], [1; 2]]);
+    }
 }
 
 /// Device method.

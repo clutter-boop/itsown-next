@@ -176,18 +176,36 @@ impl Api {
 
     /// The pads SDL lists now, in the order they connected; `None` when SDL
     /// fails to say.
-    fn gamepads(&self) -> Option<Vec<u32>> {
+    fn gamepads(&self) -> Option<GamepadIds<'_>> {
         let mut count = 0;
         // SAFETY: room for the count.
         let list = unsafe { (self.get_gamepads)(&mut count) };
         if list.is_null() {
             return None;
         }
-        // SAFETY: SDL's array of `count` ids, freed with SDL_free.
-        let ids = unsafe { std::slice::from_raw_parts(list, count.max(0) as usize) }.to_vec();
-        // SAFETY: as above.
-        unsafe { (self.free)(list.cast()) };
-        Some(ids)
+        Some(GamepadIds { api: self, list, len: count.max(0) as usize })
+    }
+}
+
+/// SDL hands us an owned array: use it in place each tick, rather than
+/// allocating a second array of the same IDs to walk.
+struct GamepadIds<'a> {
+    api: &'a Api,
+    list: *mut u32,
+    len: usize,
+}
+
+impl GamepadIds<'_> {
+    fn as_slice(&self) -> &[u32] {
+        // SAFETY: the non-null array SDL returned, owned until drop.
+        unsafe { std::slice::from_raw_parts(self.list, self.len) }
+    }
+}
+
+impl Drop for GamepadIds<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this is the allocation SDL_GetGamepads handed out.
+        unsafe { (self.api.free)(self.list.cast()) };
     }
 }
 
@@ -436,6 +454,7 @@ impl Thread<'_> {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        let listed = listed.as_slice();
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
@@ -451,7 +470,7 @@ impl Thread<'_> {
             lock(&self.shared.pads)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
-        for id in listed {
+        for &id in listed {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
