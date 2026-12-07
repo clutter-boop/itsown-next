@@ -11,6 +11,9 @@ import zipfile
 from prepare_shader_corpus import CorpusError, PAIR, prepare
 
 
+SECRET_PARTS = ("LARP_SHADER_CORPUS_TAR_GZ_B64", "LARP_SHADER_CORPUS_TAR_GZ_B64_2")
+
+
 def encode_tar(files):
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
@@ -30,14 +33,26 @@ class PrepareShaderCorpusTests(unittest.TestCase):
         self.github_env = self.temp / "github_env"
         self.env = {"RUNNER_TEMP": str(self.temp), "GITHUB_ENV": str(self.github_env)}
 
+    def set_archive_secrets(self, files):
+        encoded = encode_tar(files)
+        middle = len(encoded) // 2
+        self.env.update(zip(SECRET_PARTS, (encoded[:middle] + "\n", encoded[middle:] + "\r\n")))
+
     def test_unconfigured(self):
         prepare(self.env)
         self.assertFalse(self.root.exists())
         self.assertFalse(self.github_env.exists())
 
+    def test_incomplete_secret_skips(self):
+        for name in SECRET_PARTS:
+            with self.subTest(name=name):
+                prepare({**self.env, name: "incomplete\n"})
+                self.assertFalse(self.root.exists())
+                self.assertFalse(self.github_env.exists())
+
     def test_secret_takes_precedence_and_pairs_nested_shaders(self):
         mesh = f"nested/{PAIR[0]}"
-        self.env["LARP_SHADER_CORPUS_TAR_GZ_B64"] = encode_tar({
+        self.set_archive_secrets({
             f"./{mesh}": b"mesh", PAIR[1]: b"pixel", "baseline.json": b"{}",
             "ignored.dxil": b"not replayed",
         })
@@ -46,6 +61,7 @@ class PrepareShaderCorpusTests(unittest.TestCase):
             prepare(self.env)
         run.assert_not_called()
         self.assertEqual((self.root / mesh).read_bytes(), b"mesh")
+        self.assertEqual((self.root / PAIR[1]).read_bytes(), b"pixel")
         self.assertEqual((self.root / "pairs.txt").read_text(), f"{mesh} {PAIR[1]}\n")
         self.assertFalse((self.root / "ignored.dxil").exists())
         self.assertEqual(self.github_env.read_text().splitlines(), [
@@ -56,6 +72,8 @@ class PrepareShaderCorpusTests(unittest.TestCase):
     def test_downloaded_zip_preserves_pairs_and_passes_bearer_header_via_stdin(self):
         self.env["LARP_SHADER_CORPUS_URL"] = "https://example.invalid/corpus.zip"
         self.env["LARP_SHADER_CORPUS_TOKEN"] = "fixture-token"
+        self.env[SECRET_PARTS[0]] = "incomplete"
+        self.env[SECRET_PARTS[1]] = " \r\n"
 
         def curl(args, *, input, stdout, stderr):
             self.assertNotIn("fixture-token", args)
@@ -77,7 +95,7 @@ class PrepareShaderCorpusTests(unittest.TestCase):
         for files, message in (({"ignore.dxil": b"ignored"}, "no .cdxil"),
                                ({"../outside.cdxil": b"outside"}, "Invalid path")):
             with self.subTest(message=message):
-                self.env["LARP_SHADER_CORPUS_TAR_GZ_B64"] = encode_tar(files)
+                self.set_archive_secrets(files)
                 with self.assertRaisesRegex(CorpusError, message):
                     prepare(self.env)
                 self.assertFalse(self.root.exists())

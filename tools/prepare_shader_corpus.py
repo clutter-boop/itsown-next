@@ -60,7 +60,9 @@ def extract(archive, root, *, allow_zip):
 
 
 def prepare(env):
-    encoded = env.get("LARP_SHADER_CORPUS_TAR_GZ_B64", "")
+    part1 = env.get("LARP_SHADER_CORPUS_TAR_GZ_B64", "").strip()
+    part2 = env.get("LARP_SHADER_CORPUS_TAR_GZ_B64_2", "").strip()
+    encoded = part1 + part2 if part1 and part2 else ""
     url = env.get("LARP_SHADER_CORPUS_URL", "")
     if not encoded and not url:
         print("Private shader corpus not configured; running synthetic self-tests only.")
