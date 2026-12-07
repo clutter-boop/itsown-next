@@ -2359,6 +2359,11 @@ fn timing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_some())
 }
 
+pub(crate) fn reuse_deferred_locks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REUSE_DEFERRED_LOCKS").is_none_or(|v| v != "0"))
+}
+
 /// [`timing`] for the other modules.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn timing_run() -> bool {
@@ -8770,6 +8775,7 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        let reuse_deferred_locks = late && reuse_deferred_locks();
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -9016,7 +9022,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch);
+            let ends_at_write = list.run_deferred(&mut batch, reuse_deferred_locks);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -9049,7 +9055,7 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            if late && ends_at_write.unwrap_or_else(|| list.ends_at_write()) {
                 ends.push(lists.len());
             }
         }
@@ -9184,10 +9190,9 @@ impl Host {
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let mut backs = Vec::new();
-            for list in runs {
+            let mut add_backs = |deferred: &Deferred| {
                 backs.extend(
-                    list.deferred()
-                        .backs
+                    deferred.backs
                         .iter()
                         .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
                         .map(|&(_, at, [row, rows, pitch])| {
@@ -9195,12 +9200,26 @@ impl Host {
                             (at, at.saturating_add(span))
                         }),
                 );
-            }
+            };
             // Each write counts from the signal behind its list's group.
             let mut writes = Vec::new();
-            for (list, &group) in runs.iter().zip(&groups_of) {
+            let mut add_writes = |deferred: &Deferred, group: usize| {
                 let mark = marks.get(group).copied().unwrap_or(fence);
-                writes.extend(list.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            };
+            if reuse_deferred_locks {
+                for (list, &group) in runs.iter().zip(&groups_of) {
+                    let deferred = list.deferred();
+                    add_backs(&deferred);
+                    add_writes(&deferred, group);
+                }
+            } else {
+                for list in runs {
+                    add_backs(&list.deferred());
+                }
+                for (list, &group) in runs.iter().zip(&groups_of) {
+                    add_writes(&list.deferred(), group);
+                }
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -11085,7 +11104,7 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    fn run_deferred(&self, batch: &mut Batch, read_end: bool) -> Option<bool> {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
@@ -11114,7 +11133,8 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        for step in &self.deferred().copies {
+        let deferred = self.deferred();
+        for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -11310,6 +11330,9 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        // This submission owns the detached list; the recorded end marker
+        // cannot change between these steps and the grouping of host lists.
+        read_end.then_some(deferred.ends_at_write)
     }
 }
 

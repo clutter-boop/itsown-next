@@ -163,6 +163,11 @@ pub fn staging_reuse_current() -> bool {
 pub fn dedup_global_barriers() -> bool {
     barriers::dedup_globals_on()
 }
+/// Whether late submissions reuse their deferred-list locks, for the
+/// startup defaults line.
+pub fn reuse_deferred_locks() -> bool {
+    host::reuse_deferred_locks()
+}
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
 pub fn reflex_sleep() -> bool {
