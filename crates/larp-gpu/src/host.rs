@@ -5306,7 +5306,7 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -5317,7 +5317,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
-    let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
+    let zone = crate::submitzones::within(part);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
@@ -8053,7 +8053,10 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    {
+                        let _wait = crate::submitzones::within(crate::submitzones::Kind::CardFence);
+                        wait_card(self.event, "a submission waited for at once");
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -8542,7 +8545,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, crate::submitzones::Kind::RelayListCap, |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -8639,7 +8642,21 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        use crate::submitzones::Kind;
+        // The report of a slow call separates the list cap (which only
+        // waits for room) from the compare result area (which must empty
+        // the line). The periodic settle counters still count both in
+        // WHY_MOST.
+        let part = match why {
+            WHY_SYNC => Kind::RelaySync,
+            WHY_VALUE => Kind::RelayValue,
+            WHY_STALE => Kind::RelayRefresh,
+            WHY_RUN => Kind::RelayRun,
+            WHY_MOST => Kind::RelayResults,
+            WHY_FENCE => Kind::RelayFence,
+            _ => unreachable!("reason for a full settle: {why}"),
+        };
+        relay_wait(why, part, |line| line.line.is_empty() && !line.settling);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -8702,7 +8719,7 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, crate::submitzones::Kind::RelayRead, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -8842,7 +8859,7 @@ impl Host {
                 let settling = std::time::Instant::now();
                 {
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                    relay_wait(WHY_READ, crate::submitzones::Kind::RelayRead, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                 }
                 let waited = settling.elapsed();
                 CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -8894,7 +8911,7 @@ impl Host {
                     let waiting = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| !met(line));
+                        relay_wait(WHY_READ, crate::submitzones::Kind::RelayRead, |line| !met(line));
                     }
                     let waited = waiting.elapsed();
                     FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
@@ -9138,8 +9155,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                        let waiting = crate::submitzones::within(crate::submitzones::Kind::CardFence);
                         // A submission the card has not finished in 5 s is
                         // named with what it holds, then waited for as
                         // before: a title that waits on it gives up
@@ -9164,9 +9180,9 @@ impl Host {
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             WaitForSingleObject(self.event, INFINITE);
                         }
+                        drop(waiting);
                         stood(started);
                         working(true);
                     }
@@ -12232,6 +12248,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let _report = crate::submitzones::within(crate::submitzones::Kind::PresentReport);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -12798,7 +12815,7 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(swap_present(&p.swap_chain));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12979,6 +12996,16 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+/// Presents the buffer already queued to this swap chain. The call may
+/// enter Streamline's present hook; only the call itself, not result
+/// reporting or preparation of a generated frame, is timed here.
+pub(crate) fn swap_present(swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+    let flags = present_flags();
+    let _present = crate::submitzones::within(crate::submitzones::Kind::SwapPresent);
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    unsafe { swap_chain.Present(0, flags) }
 }
 
 /// What a list notes as its last use of a texture for every use that
