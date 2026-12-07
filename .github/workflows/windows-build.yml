@@ -135,7 +135,7 @@ jobs:
           if ($env:BASELINE) {
               ./tools/warp-submit.ps1 -Baseline (Join-Path $env:RUNNER_TEMP 'warp-baseline')
           } else {
-              ./tools/warp-submit.ps1
+              ./tools/warp-submit.ps1 -Workspace
           }
 
       - name: Save Cargo downloads and build output on main
