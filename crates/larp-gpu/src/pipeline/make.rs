@@ -411,7 +411,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 fn slow_demand(p: &Pending, frame: u64, elapsed: Duration) {
     let made = p.made.get();
-    if !p.computes() && made.is_some_and(|m| m.pipeline.is_some()) {
+    if profile::in_world(frame) && !p.computes() && made.is_some_and(|m| m.pipeline.is_some()) {
         super::retain::note(&p.key, elapsed.as_micros().try_into().unwrap_or(u64::MAX));
     }
     let maker = match made.map(|m| m.inline) {

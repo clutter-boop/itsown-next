@@ -24,7 +24,7 @@ struct Window {
 }
 
 impl Window {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { phases: AtomicU64::new(u64::MAX), world: AtomicU64::new(u64::MAX) }
     }
 
@@ -37,6 +37,11 @@ impl Window {
     fn complete(&self, frame: u64) -> bool {
         let world = self.world.load(Relaxed);
         world != u64::MAX && frame >= world.saturating_add(AFTER_FRAMES)
+    }
+
+    fn in_world(&self, frame: u64) -> bool {
+        let world = self.world.load(Relaxed);
+        world != u64::MAX && frame >= world
     }
 }
 
@@ -105,7 +110,6 @@ struct Session {
     full_menu_done: AtomicBool,
     full_render_done: AtomicBool,
     record: Mutex<Profile>,
-    window: Window,
     saved: AtomicBool,
     save_lock: Mutex<()>,
 }
@@ -118,6 +122,9 @@ struct Replay {
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 static SHADERS: OnceLock<PathBuf> = OnceLock::new();
+// The full gate can still learn slow waits when hot replay is disabled.
+// Both use the same world marker so they agree on where loading ends.
+static WINDOW: Window = Window::new();
 
 /// Keeps the first-use profile in the already validated shader cache
 /// directory, so clearing the translations also clears the profile.
@@ -146,7 +153,6 @@ pub(super) fn start(build: &str) {
         full_menu_done: AtomicBool::new(false),
         full_render_done: AtomicBool::new(false),
         record: Mutex::new(Profile::default()),
-        window: Window::new(),
         saved: AtomicBool::new(false),
         save_lock: Mutex::new(()),
     });
@@ -225,26 +231,34 @@ pub(super) fn full_gate_done(menu: bool) {
 }
 
 pub(super) fn phases_done() {
-    if let Some(s) = SESSION.get() {
-        let _ = s.window.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
-    }
+    let _ = WINDOW.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
 }
 
 pub(super) fn note_draw_rate(draws_per_frame: f64) {
-    let Some(s) = SESSION.get() else { return };
-    let frame = crate::frame::current();
-    if s.window.start_world(frame, draws_per_frame) {
-        tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
+    if !collecting() && !super::retain::on() {
+        return;
     }
+    let frame = crate::frame::current();
+    if WINDOW.start_world(frame, draws_per_frame) {
+        if collecting() {
+            tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
+        } else {
+            tracing::info!(frame, draws_per_frame, "pipeline warmup: world-like draws detected");
+        }
+    }
+}
+
+pub(super) fn in_world(frame: u64) -> bool {
+    WINDOW.in_world(frame)
 }
 
 pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
     let Some(s) = SESSION.get() else { return };
-    if s.window.complete(frame) {
+    if WINDOW.complete(frame) {
         return;
     }
     let mut record = s.record.lock().unwrap_or_else(|e| e.into_inner());
-    let (keys, limit) = if frame < s.window.phases.load(Relaxed) {
+    let (keys, limit) = if frame < WINDOW.phases.load(Relaxed) {
         (&mut record.before, BEFORE_LIMIT)
     } else {
         (&mut record.after, AFTER_LIMIT)
@@ -256,7 +270,7 @@ pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
 
 pub(super) fn waiting() -> bool {
     SESSION.get().is_some_and(|s| {
-        !s.saved.load(Relaxed) && s.window.complete(crate::frame::current()) && s.cache.get().is_some()
+        !s.saved.load(Relaxed) && WINDOW.complete(crate::frame::current()) && s.cache.get().is_some()
             && (super::make::hot_replayable() == Some(true)
                 || (s.full_menu_done.load(Relaxed) && s.full_render_done.load(Relaxed)))
     })
@@ -286,6 +300,20 @@ fn loading_frames_do_not_expire_the_world_sample() {
     assert!(!window.start_world(1_002, 4_000.0));
     assert!(!window.complete(1_600));
     assert!(window.complete(1_601));
+}
+
+#[cfg(test)]
+#[test]
+fn slow_waits_enter_the_history_only_at_or_after_the_world_marker() {
+    let window = Window::new();
+    assert!(!window.start_world(10, 2_000.0));
+    window.phases.store(20, Relaxed);
+    assert!(!window.start_world(30, 999.0));
+    assert!(!window.in_world(30));
+    assert!(window.start_world(40, 1_000.0));
+    assert!(!window.in_world(39));
+    assert!(window.in_world(40));
+    assert!(window.in_world(1_000));
 }
 
 /// Save only a complete sample, and only after the creation list is saved.
