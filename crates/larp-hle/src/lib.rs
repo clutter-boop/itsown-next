@@ -46,7 +46,8 @@ pub fn report_defaults() {
     let state = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
         "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), the heap pass on it {} \
-         (LARP_HEAP_PASS_SUBMIT=0), a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
+         (LARP_HEAP_PASS_SUBMIT=0), unchanged heap picks skipped {} (LARP_SKIP_UNCHANGED_HEAP_PICKS=0), \
+         a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
          mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), placed texture allocation sizes reused {} \
          (LARP_PLACED_TEXTURE_SIZE=0), the completed current staging arena reused {} (LARP_STAGING_REUSE_CURRENT=0), \
@@ -63,6 +64,7 @@ pub fn report_defaults() {
          (LARP_DEDUP_GLOBAL_BARRIERS=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
+        state(larp_gpu::skip_unchanged_heap_picks()),
         state(larp_gpu::upload_heap()),
         state(modules::dstorage::zlib_kept()),
         state(modules::dstorage::direct_mip_read()),

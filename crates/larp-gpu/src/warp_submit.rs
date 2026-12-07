@@ -488,6 +488,9 @@ fn heap_pass_case(threaded: bool) {
     assert_eq!(discoveries.len(), PASSES as usize);
     assert!(discoveries.iter().all(|&(_, slots, spans)| slots == VIEWS as usize && spans == BUFFERS as usize),
         "heap-pass fixture did not re-read every buffer view or find every span: {discoveries:?}");
+    let skipped = crate::draw::HEAP_PASS_UNCHANGED.load(Relaxed);
+    let expected = if crate::draw::skip_unchanged_heap_picks() { PASSES * u64::from(VIEWS - 1) } else { 0 };
+    assert_eq!(skipped, expected, "only the slot with a new span should need bookkeeping after warmup");
     let preparations = std::mem::take(&mut *PREPARATIONS.lock().unwrap());
     assert_eq!(preparations.len(), PASSES as usize);
     assert!(preparations.iter().all(|&(_, on_thread, _)| on_thread == threaded));
