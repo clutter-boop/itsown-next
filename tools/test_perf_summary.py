@@ -49,6 +49,8 @@ class PerfSummaryTests(unittest.TestCase):
         defaults = "defaults: the memory commit census on (LARP_COMMIT_CENSUS=0)"
         rows = summarize([defaults, memory, census])
         self.assertEqual(rows, summarize([defaults, memory]))
+        extended = census + "; shadow snapshots: 174 MiB active, 512 MiB idle (buffer capacity)"
+        self.assertEqual(rows, summarize([defaults, memory, extended]))
         self.assertIn("LARP_COMMIT_CENSUS: on", rows["Defaults"])
         self.assertIn("peak 40,000/41,000 MB", rows["System commit / limit"])
 
@@ -62,6 +64,10 @@ class PerfSummaryTests(unittest.TestCase):
         ])
         self.assertEqual(rows["Pipeline memory"], line)
         self.assertIn("LARP_DXIL_COMPRESS: on", rows["Defaults"])
+
+    def test_shared_creation_list_shaders_default(self):
+        rows = summarize(["defaults: queued creation-list shader containers shared on (LARP_SHARE_CREATED_SHADERS=0)"])
+        self.assertIn("LARP_SHARE_CREATED_SHADERS: on", rows["Defaults"])
 
     def test_current_telemetry(self):
         rows = summarize([

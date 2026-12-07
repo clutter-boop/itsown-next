@@ -555,8 +555,8 @@ pub(super) fn commit_census() -> bool {
 /// working set is the resident part; the rest of private commit need not
 /// have been paged out (it may never have been touched). The arena's commit
 /// is part of the process's private total, not another charge to add to it.
-/// The arena and discard counts are read as they stand, without taking the
-/// pager's lock or looking at any of its pages.
+/// The arena and discard counts and the CPU snapshot capacities are read
+/// as they stand, without taking an allocator's lock or looking at pages.
 fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u64>) {
     struct Mib(Option<u64>);
     impl std::fmt::Display for Mib {
@@ -569,16 +569,20 @@ fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u6
     }
     let (reserved, committed) = crate::pager::commit_census();
     let discarded = crate::streamed::discarded_or_reset_bytes();
+    let (shadow_active, shadow_idle) = crate::shadow::snapshot_census();
     tracing::info!(
         "memory commit census: private commit {}, total working set {}, private working set {}; \
          streaming arena: {} MiB reserved, {} MiB process-private commit (allocator-accounted), \
-         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable)",
+         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable); \
+         shadow snapshots: {} MiB active, {} MiB idle (buffer capacity)",
         Mib(process.map(|(commit, _)| commit)),
         Mib(process.map(|(_, working_set)| working_set)),
         Mib(private_working_set),
         reserved >> 20,
         committed >> 20,
         discarded >> 20,
+        shadow_active >> 20,
+        shadow_idle >> 20,
     );
 }
 
@@ -12501,6 +12505,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         copy_line(frames);
         crate::barriers::dedup_line(frames);
+        crate::rt::idle_barrier_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
