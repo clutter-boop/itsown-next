@@ -9,8 +9,8 @@
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
-//! The ray V-buffer replacement has a separate output for each diagnostics
-//! mode so both variants can live next to their shared declaration.
+//! The ray V-buffer replacement has separate outputs for each diagnostics
+//! mode and each binning path, next to their shared declaration.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -127,11 +127,11 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, define: Option<&str>) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
-    if let Some(define) = define {
+    for &define in defines {
         command.args(["-D", define]);
     }
     let run = command
@@ -189,18 +189,22 @@ fn replacements() {
             continue;
         }
         let ray_vbuffer = name == "6d7fe7745ab9c6d8.compute";
-        let suffix = match (ray_vbuffer, diagnostics) {
-            (true, true) => ".diagnostics.dxil",
-            (true, false) => ".normal.dxil",
-            (false, _) => ".dxil",
+        let variants: &[(&str, &[&str])] = match (ray_vbuffer, diagnostics) {
+            (true, true) => &[
+                (".diagnostics.dxil", &["LARP_RT_POSITION_COUNTS"]),
+                (".diagnostics.wave-match.dxil", &["LARP_RT_POSITION_COUNTS", "LARP_RT_VBUFFER_WAVE_MATCH"]),
+            ],
+            (true, false) => &[(".normal.dxil", &[]), (".normal.wave-match.dxil", &["LARP_RT_VBUFFER_WAVE_MATCH"])],
+            (false, _) => &[(".dxil", &[])],
         };
-        let to = out.join(format!("{name}{suffix}"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        let define = (ray_vbuffer && diagnostics).then_some("LARP_RT_POSITION_COUNTS");
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, define) {
-            failed.push(e);
+        for &(suffix, defines) in variants {
+            let to = out.join(format!("{name}{suffix}"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, defines) {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

@@ -59,7 +59,8 @@ pub fn report_defaults() {
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
-         the memory commit census {} (LARP_COMMIT_CENSUS=0)",
+         the memory commit census {} (LARP_COMMIT_CENSUS=0), the ray V-buffer's wave-match binning {} \
+         (LARP_RT_VBUFFER_WAVE_MATCH=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::upload_heap()),
@@ -78,6 +79,7 @@ pub fn report_defaults() {
         state(larp_gpu::pipeline_hot_warmup()),
         state(larp_gpu::pipeline_retain_slow()),
         state(larp_gpu::commit_census()),
+        state(larp_gpu::rt_vbuffer_wave_match()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;

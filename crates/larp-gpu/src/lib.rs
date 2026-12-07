@@ -136,6 +136,11 @@ pub use titleviews::title_memory_view;
 pub fn submission_thread() -> bool {
     submitter::on()
 }
+/// Whether the ray V-buffer prefers the wave-match replacement (on by
+/// default), for the startup defaults line.
+pub fn rt_vbuffer_wave_match() -> bool {
+    shader_replace::rt_vbuffer_wave_match()
+}
 /// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
 /// on by default on x86-64), for the same line.
 pub fn upload_heap() -> bool {

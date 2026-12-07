@@ -14,9 +14,9 @@
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. For
-//! the ray V-buffer, only the matching `.normal.dxil` or `.diagnostics.dxil`
-//! variant is loaded; an old unqualified file is ignored. Only
-//! the code is replaced: the translation still runs (or comes from the
+//! the ray V-buffer, only the matching diagnostics mode is loaded, with
+//! its wave-match build preferred to its baseline; an unqualified file
+//! is ignored. Only the code is replaced: the translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its
 //! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
 //! replacement binds a subset of what the translation binds; that is
@@ -253,6 +253,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         let Some(suffix) = dxil_suffix(name) else {
             continue;
         };
+        // Pick the matching wave-match build, if shipped beside the
+        // baseline, before either file is added to the map. The second
+        // container costs no memory at runtime; the baseline stays usable
+        // with older replacement folders or when the experiment is off.
+        if let Some(wave_suffix) = wave_match_suffix(suffix).filter(|_| rt_vbuffer_wave_match()) {
+            let wave_path = path.with_file_name(format!("6d7fe7745ab9c6d8.compute{wave_suffix}"));
+            if wave_path.is_file() {
+                match load(&wave_path, wave_suffix) {
+                    Ok((key, file)) => {
+                        files.insert(key, file);
+                        continue;
+                    }
+                    Err(why) => {
+                        refused += 1;
+                        tracing::warn!(file = %wave_path.display(), "shader replacement refused: {why}; using baseline");
+                    }
+                }
+            }
+        }
         match load(&path, suffix) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -330,9 +349,24 @@ fn dxil_suffix(name: &str) -> Option<&'static str> {
     match name {
         "6d7fe7745ab9c6d8.compute.normal.dxil" => (!cfg!(feature = "diagnostics")).then_some(".normal.dxil"),
         "6d7fe7745ab9c6d8.compute.diagnostics.dxil" => cfg!(feature = "diagnostics").then_some(".diagnostics.dxil"),
-        "6d7fe7745ab9c6d8.compute.dxil" => None,
+        "6d7fe7745ab9c6d8.compute.dxil"
+        | "6d7fe7745ab9c6d8.compute.normal.wave-match.dxil"
+        | "6d7fe7745ab9c6d8.compute.diagnostics.wave-match.dxil" => None,
         _ => Some(".dxil"),
     }
+}
+
+fn wave_match_suffix(baseline: &str) -> Option<&'static str> {
+    match baseline {
+        ".normal.dxil" => Some(".normal.wave-match.dxil"),
+        ".diagnostics.dxil" => Some(".diagnostics.wave-match.dxil"),
+        _ => None,
+    }
+}
+
+pub(crate) fn rt_vbuffer_wave_match() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_VBUFFER_WAVE_MATCH").as_deref() != Some(std::ffi::OsStr::new("0")))
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:

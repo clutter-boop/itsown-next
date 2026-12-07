@@ -8,8 +8,11 @@ place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLAC
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
 The ray V-buffer replacement `6d7fe7745ab9c6d8.compute` uses `.normal.dxil` or `.diagnostics.dxil`
-according to the runner's diagnostics feature. Only the diagnostics variant is compiled with
-`-D LARP_RT_POSITION_COUNTS`. The two variants share the same `.views` declaration.
+according to the runner's diagnostics feature. Only diagnostics builds use `-D LARP_RT_POSITION_COUNTS`.
+Each mode also has a `.wave-match.dxil` build (for example, `.normal.wave-match.dxil`) that is preferred
+when shipped beside its baseline. All builds share the same `.views` declaration.
+`LARP_RT_VBUFFER_WAVE_MATCH=0` uses the baseline binning loops; the "shader replaced" line for the hash
+shows the actual file used.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").

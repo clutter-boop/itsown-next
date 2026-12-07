@@ -61,7 +61,8 @@
 //   mask _742 (0xC5 or 0xD5 by s12 = (s13 == 2), 0x2DC-0x304, 0x390, 0x430; readfirstlane 0x46C).
 //   Of the three left, two are the title's: the loops after the paths that add each bin's count of
 //   lanes once a wave (WaveReadLaneFirst of the lane's bin, WaveActiveSum, WaveActiveBallot; console
-//   0xB7F0-0xB8FC and 0xB950-0xBA5C) pass data between lanes. The third, the translation's lane id
+//   0xB7F0-0xB8FC and 0xB950-0xBA5C) pass data between lanes. The WaveMatch build replaces
+//   those two loops with the same per-bin adds in one pass each. The third, the translation's lane id
 //   _165 from the first lane's thread index (the console compares its v0 at 0x6C), has a thread id
 //   for its root and stays;
 // - the translation's exact float forms are the host's plain form where the listing shows the two give the
@@ -237,6 +238,29 @@ float2 spvUnpackHalf2x16(uint value)
 {
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
+
+#ifdef LARP_RT_VBUFFER_WAVE_MATCH
+// The waterfall below visits one bin per iteration, up to 32 for a full wave of distinct
+// bins. Its elected lane is the first lane in that bin and the atomic result is unused.
+// WaveMatch gives each lane the mask of active peers in its bin, so the same leader can
+// issue the same add without serially visiting the other bins. The .x ballot is the
+// entire mask at WaveSize(32). Excluding the no-bin sentinel first cannot remove a peer
+// from any counted bin and lets those lanes skip both the match and the add.
+void add_wave_bin(uint bin, uint table, uint field)
+{
+    if (bin == 65535u)
+        return;
+    uint peers = WaveMatch(bin).x;
+    if (WaveGetLaneIndex() == firstbitlow(peers))
+    {
+        uint slot = min(_50.Load<uint>(((table + field) >> 5u) << 2u), 999999u);
+        RWByteAddressBuffer counts = heap_uav_raw(slot);
+        uint shift = view_shifts.Load<uint>(min(slot, 2097151u) * 4u);
+        uint was;
+        counts.InterlockedAdd(shifted_by(shift, min(bin * 4u, 2147483584u)), countbits(peers), was);
+    }
+}
+#endif
 
 void comp_main()
 {
@@ -11978,6 +12002,10 @@ void comp_main()
         _29450 = 65535u;
         _29451 = 65535u;
     }
+#ifdef LARP_RT_VBUFFER_WAVE_MATCH
+    add_wave_bin(_29451, _171, 352u);
+    add_wave_bin(_29450, _171, 480u);
+#else
     uint _29460;
     uint _29457 = 0u;
     uint _29459 = 1u;
@@ -12066,6 +12094,7 @@ void comp_main()
             break;
         }
     }
+#endif
 }
 
 [WaveSize(32)]
