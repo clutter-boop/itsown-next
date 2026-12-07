@@ -52,6 +52,21 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertIn("LARP_COMMIT_CENSUS: on", rows["Defaults"])
         self.assertIn("peak 40,000/41,000 MB", rows["System commit / limit"])
 
+    def test_compressed_pipeline_memory(self):
+        line = ("2 graphics and mesh host pipelines and 3 compute host pipelines live "
+                "(driver bytes not known, 0 tag refusals since the start); the layer keeps "
+                "6 shader containers (1.0 MB) and 5 translations (2.0 MB of host code, 1.1 MB stored in RAM)")
+        rows = summarize([
+            "defaults: retained DXIL packed in RAM on (LARP_DXIL_COMPRESS=0)",
+            f"pipeline memory: {line}",
+        ])
+        self.assertEqual(rows["Pipeline memory"], line)
+        self.assertIn("LARP_DXIL_COMPRESS: on", rows["Defaults"])
+
+    def test_shared_creation_list_shaders_default(self):
+        rows = summarize(["defaults: queued creation-list shader containers shared on (LARP_SHARE_CREATED_SHADERS=0)"])
+        self.assertIn("LARP_SHARE_CREATED_SHADERS: on", rows["Defaults"])
+
     def test_current_telemetry(self):
         rows = summarize([
             "defaults: the submission thread on (LARP_SUBMIT_THREAD=0 turns it off), "

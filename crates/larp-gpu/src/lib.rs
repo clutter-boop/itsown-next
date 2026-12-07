@@ -168,6 +168,10 @@ pub fn staging_reuse_current() -> bool {
 pub fn dedup_global_barriers() -> bool {
     barriers::dedup_globals_on()
 }
+/// Whether redundant post-build UAV barriers are skipped, for the startup defaults line.
+pub fn rt_skip_idle_barrier() -> bool {
+    rt::skip_idle_barrier()
+}
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
 pub fn reflex_sleep() -> bool {
@@ -182,6 +186,16 @@ pub fn watch_split() -> bool {
 /// (`dxilsurvey`; on by default), for the same line.
 pub fn dxil_survey() -> bool {
     dxilsurvey::on()
+}
+/// Whether the layer packs its retained host DXIL in RAM (on by default),
+/// for the startup defaults line. This does not select a translation.
+pub fn compress_dxil() -> bool {
+    pipeline::compress_dxil()
+}
+/// Whether the creation list shares the shader table's containers while
+/// waiting for a save (on by default), for the startup defaults line.
+pub fn share_created_shaders() -> bool {
+    pipeline::share_created_shaders()
 }
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.

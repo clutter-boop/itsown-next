@@ -55,12 +55,14 @@ pub fn report_defaults() {
          (LARP_REFLEX_SLEEP=0), the heap slot shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), \
          constant and nested shader UMin/UMax clamps \
          folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted off, \
-         the DXIL survey {} (LARP_DXIL_SURVEY=0), \
+         the DXIL survey {} (LARP_DXIL_SURVEY=0), retained DXIL packed in RAM {} (LARP_DXIL_COMPRESS=0), \
+         queued creation-list shader containers shared {} (LARP_SHARE_CREATED_SHADERS=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
          the memory commit census {} (LARP_COMMIT_CENSUS=0), adjacent duplicate host global barriers skipped {} \
-         (LARP_DEDUP_GLOBAL_BARRIERS=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
+         (LARP_DEDUP_GLOBAL_BARRIERS=0), redundant ray-tracing post-build UAV barriers skipped {} \
+         (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::upload_heap()),
@@ -74,12 +76,15 @@ pub fn report_defaults() {
         state(larp_gpu::skip_heap_shift()),
         state(larp_gpu::fold_clamps()),
         state(larp_gpu::dxil_survey()),
+        state(larp_gpu::compress_dxil()),
+        state(larp_gpu::share_created_shaders()),
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
         state(larp_gpu::pipeline_hot_warmup()),
         state(larp_gpu::pipeline_retain_slow()),
         state(larp_gpu::commit_census()),
         state(larp_gpu::dedup_global_barriers()),
+        state(larp_gpu::rt_skip_idle_barrier()),
         state(larp_gpu::alias_share_enabled()),
     );
 }
