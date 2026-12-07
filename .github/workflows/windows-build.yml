@@ -74,3 +74,19 @@ jobs:
 
       - name: WARP shader corpus replay self-test
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay_self_test --nocapture
+
+      - name: Prepare private shader corpus
+        shell: bash
+        env:
+          LARP_SHADER_CORPUS_TAR_GZ_B64: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TAR_GZ_B64 || '' }}
+          LARP_SHADER_CORPUS_URL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_URL || '' }}
+          LARP_SHADER_CORPUS_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TOKEN || '' }}
+        run: python -B tools/prepare_shader_corpus.py
+
+      - name: Replay private shader corpus
+        if: env.LARP_SHADER_CORPUS_DIR != ''
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay --nocapture
+
+      - name: Replay private shader corpus on WARP
+        if: ${{ !cancelled() && env.LARP_SHADER_CORPUS_DIR != '' }}
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
