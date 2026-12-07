@@ -152,6 +152,10 @@ pub fn heap_pass_submit() -> bool {
 pub fn skip_unchanged_heap_picks() -> bool {
     draw::skip_unchanged_heap_picks()
 }
+/// Whether a refresh batch looks up and inserts its entries in one probe.
+pub fn refresh_batch_entry() -> bool {
+    host::refresh_batch_entry()
+}
 /// Whether placed textures reuse the size their allocation returned
 /// instead of asking the driver again (`texevents`; on by default), for
 /// the same line.

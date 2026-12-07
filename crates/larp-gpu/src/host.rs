@@ -8947,7 +8947,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch { single_probe: refresh_batch_entry(), ..Batch::default() };
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
@@ -11396,11 +11396,17 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<Gathered>,
+    single_probe: bool,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: std::collections::HashMap<usize, usize>,
+}
+
+pub(crate) fn refresh_batch_entry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REFRESH_BATCH_ENTRY").is_none_or(|v| v != "0"))
 }
 
 /// What a batch has gathered for one copy.
@@ -11424,23 +11430,30 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
+        let next = self.refreshes.len();
+        let at = if self.single_probe {
+            *self.index.entry(key).or_insert(next)
+        } else {
+            match self.index.get(&key) {
+                Some(&at) => at,
+                None => {
+                    self.index.insert(key, next);
+                    next
+                }
             }
         };
+        if at == next {
+            self.refreshes.push(Gathered {
+                shadow: shadow.clone(),
+                from: usize::MAX,
+                to: 0,
+                exact: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                members: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact_members: Vec::new(),
+            });
+        }
         &mut self.refreshes[at]
     }
 

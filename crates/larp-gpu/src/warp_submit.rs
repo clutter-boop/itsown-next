@@ -505,6 +505,9 @@ fn heap_pass_case(threaded: bool) {
         p95(preparations.into_iter().map(|(_, _, elapsed)| elapsed).collect()),
         p95(times),
     );
+    let (address, len) = crate::resource::buffer_bytes(resources[0].0).unwrap();
+    let shadow = crate::shadow::find(address as u64, len).unwrap();
+    assert!(!shadow.only_held(), "the heap-pass fixture must gather a batched refresh, not just hold a copy");
     unsafe { host.device.GetDeviceRemovedReason() }.expect("WARP device survived heap passes");
     assert_no_debug_errors(&host.device);
 }

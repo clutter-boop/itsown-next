@@ -47,6 +47,7 @@ pub fn report_defaults() {
     tracing::info!(
         "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), the heap pass on it {} \
          (LARP_HEAP_PASS_SUBMIT=0), unchanged heap picks skipped {} (LARP_SKIP_UNCHANGED_HEAP_PICKS=0), \
+         refresh batch entries looked up in one probe {} (LARP_REFRESH_BATCH_ENTRY=0), \
          a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
          mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), placed texture allocation sizes reused {} \
@@ -67,6 +68,7 @@ pub fn report_defaults() {
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::skip_unchanged_heap_picks()),
+        state(larp_gpu::refresh_batch_entry()),
         state(larp_gpu::upload_heap()),
         state(modules::dstorage::zlib_kept()),
         state(modules::dstorage::direct_mip_read()),
