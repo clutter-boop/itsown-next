@@ -32,14 +32,24 @@
 //! push no view can be written in the slot: the pool does not have it. The
 //! layer's own state is as before: the detour tells it at the title's call
 //! that the slot is freed (`crate::descriptor` `view_slot_freeing`,
-//! `view_slot_freed`), and its record reads as no view from then
-//! ([`defer`] clears the word the push will overwrite with the list's link;
-//! no title code reads a freed slot's record).
+//! `view_slot_freed`). No title code reads a freed slot's record.
+//!
+//! Indexed buffer views keep their records during this wait. A list can
+//! record a draw, then the title can free the slot before the submission
+//! thread runs the indexed heap pass for that draw. If the free clears
+//! the tag, the pass reads no view: it can null a host slot the draw still
+//! names, or never make one that was left for the pass. Holding the slot
+//! back from the pool alone prevents reuse but does not prevent either.
+//! Keep the record so the pass can resolve the same view after the free,
+//! and clear it and null the host slot before returning it to the pool.
+//! This also covers an inline pass that runs after the free. It does not
+//! keep a title resource alive if the title releases it independently.
 //!
 //! The same wait keeps the host slot: a slot freed while it showed a texture
 //! of `crate::texevents`' registry keeps showing it while the slot waits here
 //! (`crate::texevents::freed_held`), for the lists above, which may run up to
-//! the push. Just before the push [`send`] ends that hold, and the host slot
+//! the push. For those views [`defer`] clears the tag at the free as before.
+//! Just before the push [`send`] ends that hold, and the host slot
 //! is made from its record, null (`crate::texevents::slot_returning`): after
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
@@ -68,6 +78,7 @@ const LIMIT: usize = 65_536;
 
 struct Waiting {
     slot: u64,
+    kept_buffer: bool,
     /// The frame of the free.
     frame: u64,
     /// The last submission started when [`FRAMES`] frames had begun since
@@ -87,8 +98,8 @@ const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// texture's), and of buffer views whose records ended independently of
+/// the slot free (for example, if the title released the resource).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
@@ -113,26 +124,18 @@ pub fn placed(push: usize) {
 }
 
 /// The title freed the view slot at `slot` (its record's address), and the
-/// layer has been told: the record reads as no view from here on, and the
-/// slot goes back to the title's pool when no list in flight can name it
+/// layer has been told: the record is cleared unless it names an indexed
+/// buffer view, and the slot goes back when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
-    // A write of the record, counted as the layer's writes are
-    // (`crate::descriptor::writing`).
-    {
-        let _writing = crate::descriptor::writing(slot);
-        // SAFETY: the slot's record, which the title gave up with this call
-        // and which no thread writes until the pool hands the slot out
-        // again; the push writes this word.
-        unsafe { (slot as *mut u32).write_unaligned(0) };
-    }
+    let kept_buffer = crate::descriptor::clear_freed_view_record(slot, true);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, frame, stamp: 0 });
+        q.push_back(Waiting { slot, kept_buffer, frame, stamp: 0 });
         MOST.fetch_max(q.len() as u64, Relaxed);
     }
     send();
@@ -173,7 +176,7 @@ pub(crate) fn send() {
             }
             early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
             FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push(w.slot);
+            ready.push((w.slot, w.kept_buffer));
             q.pop_front();
         }
     }
@@ -194,15 +197,14 @@ pub(crate) fn send() {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    for (slot, kept_buffer) in ready {
         #[cfg(feature = "diagnostics")]
         if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             w.remove(&slot);
         }
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
+        crate::descriptor::view_slot_returning(slot, kept_buffer);
         push(slot);
     }
 }
