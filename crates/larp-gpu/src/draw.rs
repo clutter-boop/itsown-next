@@ -5645,6 +5645,38 @@ impl State {
         Some(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn warp_transient_table(&mut self, list: &HostList, heap: &crate::descriptor::Heap, table: u64) -> Option<&[u32]> {
+        let host = heap.host()?;
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let first = heap.index(table)?;
+        let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let live = self.live.begin();
+        self.seen.begin(list, live);
+        let moved = crate::descriptor::stage::moved();
+        self.seen.refreshes_now(list);
+        self.seen.textures_now(list);
+        self.seen.objects_now();
+        let now = Counts {
+            moved,
+            buffers: self.seen.buffers_emptied,
+            textures: self.seen.textures_emptied,
+            objects: self.seen.objects_emptied,
+        };
+        let described = self.table_slots[0][0].described;
+        if !matches!(described, Described::Transient(_)) {
+            return None;
+        }
+        let reads = Reads { named: &[Some(ResourceType::Srv); 4], bits: &[0xF], picks: &[] };
+        let lent = self.lent.take().unwrap_or_default();
+        let at = At::Slot(0);
+        let mut built = std::mem::replace(self.built_mut(false, at), lent);
+        let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+        self.lent = Some(std::mem::replace(self.built_mut(false, at), built));
+        stood?;
+        Some(&self.built_ref(false, at).words)
+    }
+
     /// Diagnostics builds: the word a build finds
     /// for the record at `handle`, against `word`, which the list carries
     /// for it from the list before as entry `old`. Found as a build finds it

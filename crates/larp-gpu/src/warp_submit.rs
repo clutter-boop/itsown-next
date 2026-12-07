@@ -509,6 +509,113 @@ fn heap_pass_case(threaded: bool) {
     assert_no_debug_errors(&host.device);
 }
 
+fn transient_tables_case(threaded: bool) {
+    const TABLES: u32 = 192;
+    const ENTRIES: u32 = 9;
+    const LISTS: u64 = 48;
+
+    let host = host::host().unwrap();
+    let title_heap = make_heap(TABLES * ENTRIES);
+    let heap = descriptor::heap(title_heap.0);
+    let descriptors = heap.host().unwrap();
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let desc = crate::poolheap::buffer_desc(4096);
+    let resource = Title::make::<ID3D12Resource>(|iid, out| {
+        crate::resource::create_committed(
+            null(), (&raw const properties).cast(), 0, (&raw const desc).cast(),
+            D3D12_RESOURCE_STATE_COMMON.0 as u32, null(), iid, out,
+        )
+    });
+    // Consecutive fills share most records. The first four views change
+    // from table to table, and the stage doesn't name the last five.
+    for i in 0..TABLES {
+        for entry in 0..ENTRIES {
+            let first = if entry < 4 { (i + entry) % 16 } else { entry };
+            let words = [DXGI_FORMAT_R32_UINT.0 as u32, D3D12_SRV_DIMENSION_BUFFER.0 as u32,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, first * 64, 0, 64, 0, 0, 0];
+            descriptor::create_srv(null(), resource.0, &words, heap.handle(i * ENTRIES + entry).unwrap());
+        }
+    }
+    let mut layout = [0u32; 6 + ENTRIES as usize];
+    layout[2] = ENTRIES | ENTRIES << 24;
+    for k in 0..ENTRIES {
+        layout[6 + k as usize] = k << 16;
+    }
+    let layout = layout.as_ptr() as u64;
+
+    let queue = make_queue(0);
+    let alloc = Title::make::<ID3D12CommandAllocator>(|iid, out| list::create_allocator(null(), 0, iid, out));
+    let list = Title::make::<ID3D12GraphicsCommandList>(|iid, out|
+        list::create_list(null(), 0, 0, alloc.0, null(), iid, out));
+    let done = Title::make::<ID3D12Fence>(|iid, out| fence::create(null(), 0, 0, iid, out));
+    let source = buffer(&host.device, 256, false);
+    let dest = buffer(&host.device, 256, true);
+    let mut builds = Vec::new();
+    let mut executes = Vec::new();
+    for pass in 0..=LISTS {
+        if pass != 0 {
+            assert_eq!(call!(alloc.0, 8, () -> i32), S_OK);
+            assert_eq!(call!(list.0, 10, (This, This) -> i32, alloc.0, null()), S_OK);
+        }
+        list::with_state(list.0, |recording, state| {
+            let mut last = 0;
+            let started = Instant::now();
+            for i in 0..TABLES {
+                let table = heap.handle(i * ENTRIES).unwrap();
+                crate::tablefill::filled(table, layout);
+                state.set_table(false, 0, table);
+                let words = state.warp_transient_table(recording, heap, table).expect("build a transient title table");
+                assert_eq!(words.len(), ENTRIES as usize);
+                last = words[0];
+            }
+            if pass != 0 {
+                builds.push(started.elapsed());
+            }
+            assert_ne!(last, descriptors.title_null(), "the fixture must build real view slots");
+            // SAFETY: the buffers outlive the fence; the source promotes to
+            // COPY_SOURCE and the readback destination stays in COPY_DEST.
+            unsafe { recording.list.CopyBufferRegion(&dest, 0, &source, 0, 256) };
+        });
+        assert_eq!(call!(list.0, 9, () -> i32), S_OK);
+        let started = Instant::now();
+        call!(queue.0, 33, (u32, *const This, u64, u32) -> (), 1, &list.0, pass + 1, 0);
+        if pass != 0 {
+            executes.push(started.elapsed());
+        }
+        assert_eq!(call!(queue.0, 14, (This, u64) -> i32, done.0, pass + 1), S_OK);
+        while fence::value(done.0) <= pass {
+            assert!(started.elapsed() < Duration::from_secs(10), "transient-table submission did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        crate::submitter::drain();
+        if pass == 0 {
+            PREPARATIONS.lock().unwrap().clear();
+        }
+    }
+    let preparations = std::mem::take(&mut *PREPARATIONS.lock().unwrap());
+    assert_eq!(preparations.len(), LISTS as usize);
+    assert_eq!(builds.len(), LISTS as usize);
+    assert!(preparations.iter().all(|&(_, on_thread, _)| on_thread == threaded));
+    let p95 = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[samples.len() * 95 / 100]
+    };
+    eprintln!(
+        "WARP transient tables {}: {LISTS} lists, {TABLES} tables/list, table build p95 {:?}, CPU prep p95 {:?}, Execute p95 {:?}",
+        if threaded { "threaded" } else { "inline" },
+        p95(builds),
+        p95(preparations.into_iter().map(|(_, _, elapsed)| elapsed).collect()),
+        p95(executes),
+    );
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("WARP device survived the transient tables");
+    assert_no_debug_errors(&host.device);
+}
+
 fn run(threaded: bool) {
     let runtime = init_runtime();
     host::init_warp(&runtime).expect("create larp-gpu host on WARP with enhanced barriers");
@@ -570,4 +677,5 @@ fn run(threaded: bool) {
     drop(preparations);
     PREPARATIONS.lock().unwrap().clear();
     heap_pass_case(threaded);
+    transient_tables_case(threaded);
 }
