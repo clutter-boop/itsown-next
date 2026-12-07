@@ -138,6 +138,10 @@ pub use titleviews::title_memory_view;
 pub fn submission_thread() -> bool {
     submitter::on()
 }
+/// Whether cleanup sweeps run without waiting for flights, for the startup defaults line.
+pub fn nonblocking_sweep() -> bool {
+    host::nonblocking_sweep()
+}
 /// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
 /// on by default on x86-64), for the same line.
 pub fn upload_heap() -> bool {
