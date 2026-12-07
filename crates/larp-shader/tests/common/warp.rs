@@ -7,6 +7,31 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+// Agility is private to the WARP test binaries, not the library or runner.
+#[cfg(target_env = "msvc")]
+std::arch::global_asm!(
+    r#".section .drectve,"yn""#,
+    r#".ascii " /EXPORT:D3D12SDKVersion,DATA /EXPORT:D3D12SDKPath,DATA""#,
+);
+
+#[cfg(target_env = "msvc")]
+#[unsafe(no_mangle)]
+#[used]
+static D3D12SDKVersion: u32 = 621;
+
+#[cfg(target_env = "msvc")]
+#[repr(transparent)]
+struct SdkPath(*const u8);
+
+// SAFETY: the export points to a static, NUL-terminated string.
+#[cfg(target_env = "msvc")]
+unsafe impl Sync for SdkPath {}
+
+#[cfg(target_env = "msvc")]
+#[unsafe(no_mangle)]
+#[used]
+static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+
 pub const CHILD: &str = "LARP_TEST_WARP_CHILD";
 const CASE_LIMIT: Duration = Duration::from_secs(45);
 pub const POLL: Duration = Duration::from_millis(10);
@@ -64,11 +89,53 @@ pub fn isolated(case: &str, run: fn()) {
 }
 
 pub fn host() -> Host {
+    host_with_gpu_validation(false)
+}
+
+pub fn validated_host() -> Host {
+    host_with_gpu_validation(true)
+}
+
+fn host_with_gpu_validation(gpu_validation: bool) -> Host {
+    #[cfg(target_env = "msvc")]
+    load_warp();
+    if gpu_validation {
+        // SAFETY: the isolated child has not created a device yet. D3D12
+        // requires both validation settings to be applied before that point.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok()
+                && let Some(debug) = debug
+            {
+                debug.EnableDebugLayer();
+                if let Ok(debug) = debug.cast::<ID3D12Debug1>() {
+                    debug.SetEnableGPUBasedValidation(true);
+                    eprintln!("WARP: enabled D3D12 debug layer and GPU-based validation");
+                } else {
+                    eprintln!("WARP: GPU-based validation unavailable");
+                }
+            }
+        }
+    }
     let host = Host::new().expect("create SM 6.6 D3D12 WARP device");
     if host.device.cast::<ID3D12InfoQueue>().is_err() {
         eprintln!("D3D12 Debug Layer unavailable: install Graphics Tools or the matching SDK layers");
     }
     host
+}
+
+#[cfg(target_env = "msvc")]
+fn load_warp() {
+    use std::os::windows::ffi::OsStrExt;
+    let exe = std::env::current_exe().expect("locate isolated WARP test executable");
+    let dir = exe.parent().unwrap();
+    let path = dir.join("D3D12").join("d3d10warp.dll");
+    assert!(path.is_file(), "missing {}; run tools/install-test-warp.ps1 before running the WARP suites", path.display());
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the absolute path is NUL-terminated. Keep the DLL loaded for
+    // the lifetime of this isolated process, before DXGI enumerates WARP.
+    let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+    assert!(!module.is_null(), "load {}: {}", path.display(), std::io::Error::last_os_error());
 }
 
 pub unsafe fn resource(
@@ -118,12 +185,16 @@ pub unsafe fn command_list(device: &ID3D12Device) -> (ID3D12CommandAllocator, ID
 }
 
 pub fn shader_heaps(device: &ID3D12Device) -> [Option<ID3D12DescriptorHeap>; 2] {
+    shader_heaps_with_views(device, 1)
+}
+
+pub fn shader_heaps_with_views(device: &ID3D12Device, views: u32) -> [Option<ID3D12DescriptorHeap>; 2] {
     [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER].map(|kind| {
         // SAFETY: the heap description is valid for either shader-visible type.
         Some(unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: 1,
+                NumDescriptors: if kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { 1 } else { views },
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             })

@@ -63,6 +63,17 @@ jobs:
       - name: Shader codegen performance tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test perf_codegen -- --nocapture
 
+      - name: Provision current WARP and D3D12 debug layers
+        run: ./tools/install-test-warp.ps1 -Toolchain stable-x86_64-pc-windows-msvc
+
+      # Agility's matching layers still need the system Graphics Tools capability.
+      # If this image cannot install it, the WARP tests log the unavailable layer
+      # and still check the readbacks. Validation errors themselves fail the tests.
+      - name: Enable Graphics Tools for GPU-based validation
+        timeout-minutes: 3
+        continue-on-error: true
+        run: Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' -ErrorAction Stop
+
       - name: WARP shader stability tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_stability -- --nocapture
 
@@ -79,6 +90,7 @@ jobs:
         shell: bash
         env:
           LARP_SHADER_CORPUS_TAR_GZ_B64: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TAR_GZ_B64 || '' }}
+          LARP_SHADER_CORPUS_TAR_GZ_B64_2: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TAR_GZ_B64_2 || '' }}
           LARP_SHADER_CORPUS_URL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_URL || '' }}
           LARP_SHADER_CORPUS_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TOKEN || '' }}
         run: python -B tools/prepare_shader_corpus.py

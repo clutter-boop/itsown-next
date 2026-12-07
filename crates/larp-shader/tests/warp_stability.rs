@@ -63,7 +63,17 @@ fn bounded_loop_and_aliasing() {
 
 #[test]
 fn mesh_pixel_readback() {
-    isolated("mesh_pixel_readback", mesh_pixel);
+    isolated("mesh_pixel_readback", || mesh_pixel(None));
+}
+
+#[test]
+fn material_mesh_pixel_indirect_readback() {
+    isolated("material_mesh_pixel_indirect_readback", || mesh_pixel(Some(0xba78_6213)));
+}
+
+#[test]
+fn divergent_material_tile_readback() {
+    isolated("divergent_material_tile_readback", material_tile);
 }
 
 #[test]
@@ -179,15 +189,87 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
     }
 }
 
-fn mesh_pixel() {
-    let host = host();
-    let mesh = translated(&common::mesh());
-    let pixel = translated(&common::pixel());
+fn material_views(dev: &ID3D12Device) -> ([Option<ID3D12DescriptorHeap>; 2], [ID3D12Resource; 2]) {
+    let heaps = warp::shader_heaps_with_views(dev, 2);
+    // SAFETY: each upload buffer is kept alive by the caller through its
+    // submission fence. The heap has a slot for each typed SRV we write.
+    let views = unsafe {
+        let start = heaps[0].as_ref().unwrap().GetCPUDescriptorHandleForHeapStart();
+        let stride = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        std::array::from_fn(|i| {
+            let desc = buffer(16 * common::MATERIAL_ELEMENTS as u64, D3D12_RESOURCE_FLAG_NONE);
+            let view = resource(dev, &desc, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let data: [[u32; 4]; common::MATERIAL_ELEMENTS] = std::array::from_fn(|element| {
+                [common::material_texel(i as u32, element as u32).to_bits(), 0, 0, 0]
+            });
+            write_upload(&view, data.as_flattened());
+            dev.CreateShaderResourceView(&view, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        NumElements: common::MATERIAL_ELEMENTS as u32,
+                        ..Default::default()
+                    },
+                },
+            }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * stride as usize });
+            view
+        })
+    };
+    (heaps, views)
+}
+
+fn material_tile() {
+    let host = warp::validated_host();
+    let seed = 0x8462_dc13;
+    let shader = translated(&common::material_tile(seed));
+    let (root, pso) = host.compute_pipeline(&shader).expect("create divergent tile PSO");
+    assert_eq!(shader.root_uavs, [0]);
+    let user_data = vec![0u32; shader.user_data_dwords() as usize];
+    // SAFETY: the heaps, views and buffers outlive the fence. Each lane
+    // writes one dword in its own slot of the root UAV.
+    unsafe {
+        let dev = &host.device;
+        let bytes = (common::TILE_THREADS * size_of::<u32>()) as u64;
+        let output = resource(dev, &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let readback = resource(dev, &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+            D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let (heaps, _views) = material_views(dev);
+        let queue = command_queue(dev);
+        let (_alloc, list) = command_list(dev);
+        list.SetPipelineState(&pso);
+        list.SetDescriptorHeaps(&heaps);
+        list.SetComputeRootSignature(&root);
+        list.SetComputeRoot32BitConstants(0, user_data.len() as u32, user_data.as_ptr().cast(), 0);
+        list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&readback, 0, &output, 0, bytes);
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        submit(&queue, &list);
+        queue.Signal(&fence, 1).unwrap();
+        fence_wait(dev, &fence, 1);
+        debug_errors(dev);
+        let mut words = [0; common::TILE_THREADS];
+        read_words(&readback, 0, &mut words);
+        for (lane, actual) in words.into_iter().enumerate() {
+            assert_eq!(actual, common::tile_reference(seed, lane as u32), "lane {lane}");
+        }
+    }
+}
+
+fn mesh_pixel(material: Option<u32>) {
+    let host = if material.is_some() { warp::validated_host() } else { host() };
+    let mesh = translated(&material.map_or_else(common::mesh, common::material_mesh));
+    let pixel = translated(&material.map_or_else(common::pixel, common::material_pixel));
     let dev = &host.device;
     // SAFETY: the feature struct, resource descriptions and copy locations
     // match the APIs; live resources and the RTV heap outlast execution.
     unsafe {
         if !mesh_supported(dev) {
+            assert!(material.is_none(), "the indirect material draw requires mesh-capable WARP");
             eprintln!("SKIP mesh execution: WARP reports no mesh shader tier (both DXIL blobs validated)");
             return;
         }
@@ -217,8 +299,12 @@ fn mesh_pixel() {
         dev.CreateRenderTargetView(&target, None, rtv);
         let queue = command_queue(dev);
         let (_alloc, list) = command_list(dev);
-        let heaps = shader_heaps(dev);
-        let mesh_list: ID3D12GraphicsCommandList6 = list.cast().expect("mesh commands on WARP");
+        let (heaps, _views) = if material.is_some() {
+            let (heaps, views) = material_views(dev);
+            (heaps, Some(views))
+        } else {
+            (shader_heaps(dev), None)
+        };
         list.ClearRenderTargetView(rtv, &[0., 1., 0., 1.], None);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -230,7 +316,28 @@ fn mesh_pixel() {
         list.SetGraphicsRoot32BitConstant(0, 0, 0);
         list.SetGraphicsRoot32BitConstant(1, 0, 0);
         list.SetPipelineState(&pso);
-        mesh_list.DispatchMesh(1, 1, 1);
+        let _indirect = if material.is_some() {
+            let cmd = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default()
+            };
+            let mut signature: Option<ID3D12CommandSignature> = None;
+            dev.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>() as u32,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &cmd,
+                ..Default::default()
+            }, None::<&ID3D12RootSignature>, &mut signature).expect("create indirect mesh signature");
+            let signature = signature.unwrap();
+            let args = resource(dev, &buffer(24, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            write_upload(&args, &[0, 1, 1, 1, 1, 1]);
+            list.ExecuteIndirect(&signature, 1, &args, 12, None::<&ID3D12Resource>, 0);
+            Some((signature, args))
+        } else {
+            let mesh_list: ID3D12GraphicsCommandList6 = list.cast().expect("mesh commands on WARP");
+            mesh_list.DispatchMesh(1, 1, 1);
+            None
+        };
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let src = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&target),
@@ -248,7 +355,10 @@ fn mesh_pixel() {
         queue.Signal(&fence, 1).unwrap();
         fence_wait(dev, &fence, 1);
         debug_errors(dev);
-        for (x, y, expected) in [(3, 12, [1., 0., 0., 1.]), (15, 0, [0., 1., 0., 1.])] {
+        let red = material.map_or(1., common::material_red);
+        let clear = [0., 1., 0., 1.];
+        let shifted_edge = material.map(|_| (2, 12, clear));
+        for (x, y, expected) in [(3, 12, [red, 0., 0., 1.]), (15, 0, clear)].into_iter().chain(shifted_edge) {
             let at = footprint.Offset as usize + y * footprint.Footprint.RowPitch as usize + 16 * x;
             let mut sample = [0; 4];
             read_words(&readback, at, &mut sample);

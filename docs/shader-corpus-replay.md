@@ -57,6 +57,7 @@ In PowerShell, from the repo:
 $env:LARP_SHADER_CORPUS_DIR = "$env:LOCALAPPDATA\larp\shader-corpus"
 $env:LARP_SHADER_CORPUS_OUT = Join-Path $env:LARP_SHADER_CORPUS_DIR "baseline.json"
 cargo test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay --nocapture
+./tools/install-test-warp.ps1
 cargo test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
 ```
 
@@ -67,8 +68,8 @@ bytes, or instruction records fail the comparison. Translation failures
 fail even without a baseline. The JSON is deterministic: wall-clock
 latencies are printed, not persisted or used to gate.
 
-The first command also runs on Linux with the equivalent environment
-variables. The second needs Windows, WARP mesh support for mesh cases, and
+The portable replay also runs on Linux with the equivalent environment
+variables. The WARP replay needs Windows, the provisioned WARP runtime, and
 the SDK's DXIL validator. It validates DXIL and creates PSOs using the
 shader-derived test state, not the game's full pipeline state, draw
 commands, inputs, or bindings. A pass does not reproduce or rule out a
@@ -91,22 +92,39 @@ automatically pairs the two named crash shaders when both are present
 and there is no `pairs.txt`. A root-level `baseline.json`, if present,
 enables the portable codegen baseline check.
 
-**Small corpus (recommended).** From a Bash shell with GitHub CLI access,
-set the repository Actions secret using stdin. Replace the path with the
-private corpus folder; it should contain only the inputs to share.
-The **base64 value** must fit GitHub's 48 KB limit (roughly 36 KiB of
-compressed tar data).
+**Small corpus (recommended).** Base64-encode the gzip tar and split the
+text into two nonempty parts, each under 32,000 characters to fit in a
+Windows environment variable. Set the
+repository Actions secrets `LARP_SHADER_CORPUS_TAR_GZ_B64` (first part)
+and `LARP_SHADER_CORPUS_TAR_GZ_B64_2` (second part). Paste each part as a
+single line in GitHub, or use stdin with the GitHub CLI as shown below.
+The workflow joins the parts in order and ignores the base64 input if
+either part is missing. Replace the path with a private corpus folder
+containing only the inputs to share.
 
 ```bash
-set -o pipefail
-tar -C "/path/to/private/shader-corpus" -czf - . | base64 | tr -d '\r\n' | gh secret set LARP_SHADER_CORPUS_TAR_GZ_B64 --repo clutter-boop/itsown-next
+(
+  set -euo pipefail
+  umask 077
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  tar -C "/path/to/private/shader-corpus" -czf - . | base64 | tr -d '\r\n' > "$scratch/corpus.b64"
+  size=$(wc -c < "$scratch/corpus.b64")
+  half=$(( (size + 1) / 2 ))
+  if (( half >= 32000 )); then
+    echo "Use the private HTTPS fallback for this corpus." >&2
+    exit 1
+  fi
+  head -c "$half" "$scratch/corpus.b64" | gh secret set LARP_SHADER_CORPUS_TAR_GZ_B64 --repo clutter-boop/itsown-next
+  tail -c "+$((half + 1))" "$scratch/corpus.b64" | gh secret set LARP_SHADER_CORPUS_TAR_GZ_B64_2 --repo clutter-boop/itsown-next
+)
 ```
 
 **Larger corpus.** Store the `.tar.gz`, `.tgz`, or `.zip` at a durable
 private HTTPS endpoint. Set the Actions secret `LARP_SHADER_CORPUS_URL`
 to that endpoint and, if it requires a bearer token, set
-`LARP_SHADER_CORPUS_TOKEN` to a read-only token for the archive. Remove
-any `LARP_SHADER_CORPUS_TAR_GZ_B64` secret to use the URL fallback.
+`LARP_SHADER_CORPUS_TOKEN` to a read-only token for the archive. Leave
+at least one of the two base64 secrets unset to use the URL fallback.
 Do not use a public URL or an expiring Actions artifact. An archive
 that is configured but cannot be fetched or contains no `.cdxil` files
 fails CI instead of silently skipping.

@@ -23,6 +23,63 @@ const COMPILE_P95_LIMIT: Duration = Duration::from_secs(5);
 const SUBMIT_P95_LIMIT: Duration = Duration::from_secs(1);
 const STALL_LIMIT: Duration = Duration::from_secs(10);
 
+#[test]
+fn material_pipeline_batch() {
+    warp::isolated("material_pipeline_batch", || {
+        const GRAPHICS: usize = 48;
+        const COMPUTE: usize = 16;
+        const MESHES: usize = 8;
+        let host = warp::host();
+        assert!(warp::mesh_supported(&host.device), "the PSO batch requires mesh-capable WARP");
+        let mut validator = warp::validator();
+        let wall = Instant::now();
+        let mut translation = Duration::ZERO;
+        let mut validation = Duration::ZERO;
+        let mut prepare = |source: Vec<u8>| {
+            let start = Instant::now();
+            let mut shader = emit::translate(&source).expect("translate material fixture");
+            translation += start.elapsed();
+            let start = Instant::now();
+            validator.validate(&mut shader.dxil).expect("validate and sign material DXIL");
+            validation += start.elapsed();
+            shader
+        };
+        // A graphics batch commonly reuses a mesh program across material
+        // variants. The pixel and compute programs vary a live seed; these
+        // are distinct PSOs, not repeat lookups of one driver-cache key.
+        let meshes: Vec<_> = (0..MESHES).map(|i| prepare(common::material_mesh(100 + i as u32))).collect();
+        let pixels: Vec<_> = (0..GRAPHICS).map(|i| prepare(common::material_pixel(200 + i as u32))).collect();
+        let computes: Vec<_> = (0..COMPUTE).map(|i| prepare(common::material_tile(300 + i as u32))).collect();
+        for shaders in [&meshes, &pixels, &computes] {
+            let unique: std::collections::HashSet<_> = shaders.iter().map(|shader| shader.dxil.as_slice()).collect();
+            assert_eq!(unique.len(), shaders.len(), "batch shader variants must have distinct bytecode");
+        }
+        let mut pipelines = Vec::with_capacity(GRAPHICS + COMPUTE);
+        let mut samples = Vec::with_capacity(pipelines.capacity());
+        let mut measure = |create: &mut dyn FnMut() -> Pipeline| {
+            let start = Instant::now();
+            let pipeline = create();
+            samples.push(start.elapsed());
+            pipelines.push(pipeline);
+        };
+        for (i, pixel) in pixels.iter().enumerate() {
+            measure(&mut || warp::mesh_pipeline(&host, &meshes[i % MESHES], pixel));
+        }
+        for shader in &computes {
+            measure(&mut || host.compute_pipeline(shader).expect("create material compute PSO"));
+        }
+        warp::device_ok(&host.device);
+        warp::debug_errors(&host.device);
+        assert_eq!(pipelines.len(), GRAPHICS + COMPUTE);
+        let total: Duration = samples.iter().sum();
+        let [p50, p95, max] = timing::percentiles(&mut samples);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        println!("warp_perf fixture=material_batch graphics={GRAPHICS} compute={COMPUTE} shaders={} translate_ms={:.3} validate_ms={:.3} create_total_ms={:.3} create_p50_ms={:.3} create_p95_ms={:.3} create_max_ms={:.3} wall_ms={:.3}",
+            meshes.len() + pixels.len() + computes.len(), ms(translation), ms(validation), ms(total),
+            ms(p50), ms(p95), ms(max), ms(wall.elapsed()));
+    });
+}
+
 fn report(fixture: &str, phase: &str, samples: &mut [Duration], p95_limit: Duration) {
     let first = samples[0].as_secs_f64() * 1000.;
     let [p50, p95, max] = timing::percentiles(samples);
