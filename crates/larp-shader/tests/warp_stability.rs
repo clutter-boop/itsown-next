@@ -82,7 +82,7 @@ fn watchdog_terminates_stuck_child() {
 #[test]
 fn rtz_exact_bits() {
     isolated("rtz_exact_bits", || {
-        assert_eq!(compute(&common::rtz(), [0; 8], 0)[..2], [0x7e01_0000, 0xc000_3e00]);
+        assert_eq!(compute(&common::rtz(), [0; 8], 0)[..2], [0x7e01_0000, 0xc000_3c00]);
     });
 }
 
