@@ -324,8 +324,8 @@ impl Piece {
 }
 
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
-/// starting in `state` with `flags`; `None` where it is too large for one
-/// or no heap can be made (the caller makes a committed one, as before).
+/// starting in `state` with `flags`; `None` where it cannot be placed and
+/// given a piece tag (the caller makes a committed one, as before).
 /// Its bytes are not zeroed.
 #[track_caller]
 pub(crate) fn buffer(
@@ -380,19 +380,32 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
+    match attach_piece(buffer, unknown, |buffer, tag| {
+        // SAFETY: a plain call on a live buffer; the host takes a reference
+        // of its own on success and releases it when it destroys the buffer.
+        unsafe { buffer.SetPrivateDataInterface(&KEY, tag) }
+    }) {
+        Ok(buffer) => Some(buffer),
+        Err(e) => {
+            if COUNT[2].fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(error = %e, size, kind = kind as usize, "a placed buffer refused its piece tag: committed instead (said once)");
+            }
+            None
+        }
+    }
+}
+
+/// A buffer with no tag must die before the piece is returned to the heap.
+fn attach_piece<B, P, E>(buffer: B, tag: P, attach: impl FnOnce(&B, &P) -> Result<(), E>) -> Result<B, E> {
+    if let Err(e) = attach(&buffer, &tag) {
+        drop(buffer);
+        drop(tag);
+        Err(e)
+    } else {
+        Ok(buffer)
+    }
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
@@ -452,7 +465,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// heap of each kind for reuse. Count those retained whole, not free
 /// pieces in heaps that still have live buffers. Take both occupancy and
 /// churn under the existing census lock, and let go before logging.
-pub(crate) fn report() -> [u64; 5] {
+pub(crate) fn report() -> [u64; 4] {
     let (heaps, upload, readback) = {
         let mut pools = pools();
         let mut heaps: u64 = 0;
@@ -469,16 +482,36 @@ pub(crate) fn report() -> [u64; 5] {
     };
     let (un, ue, um, ur) = upload;
     let (rn, re, rm, rr) = readback;
+    let tag_fallbacks = COUNT[2].load(Ordering::Relaxed);
     tracing::info!(
         "placed buffer heaps: upload {ue}/{un} empty ({} MiB retained empty), {um} made, {ur} released; \
-         readback {re}/{rn} empty ({} MiB retained empty), {rm} made, {rr} released",
+         readback {re}/{rn} empty ({} MiB retained empty), {rm} made, {rr} released; {tag_fallbacks} tag refusals with piece returned since the start",
         ue * (HEAP >> 20), re * (HEAP >> 20),
     );
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attach_piece;
+    use std::cell::RefCell;
+
+    #[test]
+    fn refused_tag_returns_piece_after_buffer_dies() {
+        struct Probe<'a>(&'static str, &'a RefCell<Vec<&'static str>>);
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        let dropped = RefCell::new(Vec::new());
+        let refused = attach_piece(Probe("buffer", &dropped), Probe("piece", &dropped), |_, _| Err("refused"));
+        assert_eq!(refused.err(), Some("refused"));
+        assert_eq!(*dropped.borrow(), ["buffer", "piece"]);
+    }
 }
