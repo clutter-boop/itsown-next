@@ -34,7 +34,6 @@ function Stage-Package($Id, $Version, $Subdir, $Files) {
 
 Stage-Package 'microsoft.direct3d.warp' '1.0.23' 'WARP' @('d3d10warp.dll')
 Stage-Package 'microsoft.direct3d.d3d12' '1.621.0' 'D3D12' @('D3D12Core.dll', 'd3d12SDKLayers.dll')
-# Each pass exercises both threaded and inline submission.
 $repeats = 30
 for ($attempt = 1; $attempt -le $repeats; $attempt++) {
     Write-Host "WARP submission stress run $attempt/$repeats (threaded and inline)"
