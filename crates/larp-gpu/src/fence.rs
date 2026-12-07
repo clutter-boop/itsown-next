@@ -32,6 +32,31 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// A title fence kept past the call that gave it to a queue.
+pub(crate) struct FenceRef(This);
+
+// SAFETY: the reference count and value are atomic, and the waiters are
+// locked. The owned reference keeps the fence alive on the receiving thread.
+unsafe impl Send for FenceRef {}
+
+impl FenceRef {
+    /// `this` must be a live title fence for the duration of this call.
+    pub(crate) unsafe fn new(this: This) -> Self {
+        object::add_ref(this);
+        Self(this)
+    }
+
+    pub(crate) fn as_raw(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -157,3 +182,39 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn title_fence() -> This {
+        let fence = Box::new(Fence {
+            object: Object::new(&FUNCTIONS),
+            value: AtomicU64::new(7),
+            flags: 0,
+            waiters: Mutex::new(Vec::new()),
+        });
+        let this = Box::into_raw(fence).cast();
+        assert_eq!(object::add_ref(this), 1);
+        this
+    }
+
+    #[test]
+    fn deferred_fence_survives_the_titles_release() {
+        let this = title_fence();
+        // SAFETY: the title still has its reference.
+        let kept = unsafe { FenceRef::new(this) };
+        assert_eq!(release(this), 1);
+        assert_eq!(std::thread::spawn(move || value(kept.as_raw())).join().unwrap(), 7);
+    }
+
+    #[test]
+    fn dropping_a_deferred_job_releases_its_fence() {
+        let this = title_fence();
+        // SAFETY: the title still has its reference.
+        let kept = unsafe { FenceRef::new(this) };
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || drop(kept));
+        drop(job);
+        assert_eq!(release(this), 0);
+    }
+}
