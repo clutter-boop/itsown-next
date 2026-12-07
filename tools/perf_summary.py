@@ -2,6 +2,7 @@
 """Summarize one game.log: python3 tools/perf_summary.py game.log
 
 Compare runs: python3 tools/perf_summary.py game.log --baseline baseline.log
+Gate regressions: add --check [--max-regression-pct 5].
 Each file should contain one run. All logged windows, including startup
 and loading, are included. The log has window quantiles, not frame samples:
 window quantiles can be compared, but an exact run-wide 1% low cannot.
@@ -11,6 +12,7 @@ Single-interval stalls are reported separately using the meter's ms/frame.
 import argparse
 from collections import Counter
 from datetime import datetime
+import math
 from pathlib import Path
 import re
 from statistics import mean, median
@@ -26,6 +28,7 @@ PRESENTS = re.compile(
     rf"median {NUMBER}, 95th percentile {NUMBER}, 99th {NUMBER}, longest {NUMBER};"
 )
 FRAME_REPORT = re.compile(rf"^{NUMBER} fps, {NUMBER} ms/frame \({NUMBER} ms preparing: copies ")
+DEVICE_ERROR = re.compile(r"\b(?:DXGI_ERROR_DEVICE_(?:HUNG|REMOVED)|0x887A000[56])\b", re.IGNORECASE)
 COMMIT = re.compile(r"(\d+) MB committed of a limit of (\d+) MB")
 CARD_MEMORY = re.compile(
     r"(?:the card, for this process: |the card's own memory in use )(\d+)"
@@ -66,6 +69,10 @@ def memory_summary(samples):
 
 
 def summarize(lines):
+    return analyze(lines)[0]
+
+
+def analyze(lines):
     dates, present_dates, presents = [], [], []
     has_interval_report = False
     frame_reports = 0
@@ -79,6 +86,7 @@ def summarize(lines):
     card_clock, upload = [], []
     features, staging, defaults = {}, {}, {}
     texture_checks = Counter()
+    metrics, device_errors = {}, set()
 
     for line in lines:
         msg = ANSI.sub("", line).strip()
@@ -93,6 +101,7 @@ def summarize(lines):
             else:
                 dates.append(timestamp)
 
+        device_errors.update(match[0].upper() for match in DEVICE_ERROR.finditer(msg))
         if match := PRESENTS.match(msg):
             frames, *values = match.groups()
             presents.append((int(frames), *map(float, values)))
@@ -175,10 +184,13 @@ def summarize(lines):
         seconds = (present_dates[-1] - present_dates[0]).total_seconds()
         if seconds > 0:
             fps = (frames - presents[0][0] + single_intervals) / seconds
+            metrics["Average FPS"] = fps
             rows["Average FPS"] = f"{fps:.2f} between first and last present reports"
     rows["Present gaps (ms)"] = rows["Windows with gap >100 ms"] = rows["Worst present gaps"] = rows["1% low"] = MISSING
     if presents:
         _, shortest, p50, p95, p99, maxima = zip(*presents)
+        metrics["Present gap p50 (ms)"] = median(p50)
+        metrics["Present gap p95 (ms)"] = median(p95)
         spikes = sum(value > 100 for value in maxima)
         rows["Present gaps (ms)"] = (
             f"min {min(shortest):.1f}; median window p50/p95/p99 "
@@ -189,6 +201,7 @@ def summarize(lines):
         rows["Worst present gaps"] = f"{worst} (largest window maxima)"
         if min(p99) > 0:
             fps_lows = [1000 / gap for gap in p99]
+            metrics["1% low FPS proxy"] = median(fps_lows)
             rows["1% low"] = (
                 f"exact not in log; FPS proxy (1000/window p99): "
                 f"median {median(fps_lows):.2f}, worst {min(fps_lows):.2f}"
@@ -255,24 +268,57 @@ def summarize(lines):
         )
     rows["Staging"] = "; ".join(f"{name}: {value}" for name, value in staging.items()) or MISSING
     rows["Heap pass"] = features.get("Heap pass", MISSING)
-    return rows
+    return rows, metrics, device_errors
 
 
 def read_log(path):
     with path.open(encoding="utf-8-sig", errors="replace") as log:
-        return summarize(log)
+        return analyze(log)
+
+
+def regressions(baseline, current, device_errors, limit):
+    failures = []
+    if device_errors:
+        failures.append("candidate GPU errors: " + ", ".join(sorted(device_errors)))
+    if not baseline:
+        failures.append("no comparable performance metrics in baseline")
+    for label, before in baseline.items():
+        after = current.get(label)
+        if after is None:
+            failures.append(f"{label}: missing from candidate")
+            continue
+        delta = (before - after) if label.endswith(("FPS", "FPS proxy")) else (after - before)
+        if delta <= 0:
+            continue
+        pct = 100 * delta / before if before > 0 else math.inf
+        if pct > limit and not math.isclose(pct, limit, rel_tol=1e-12):
+            failures.append(f"{label}: {before:.4g} -> {after:.4g} ({pct:.2f}% worse)")
+    return failures
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("log", type=Path, help="game.log to summarize")
     parser.add_argument("--baseline", type=Path, help="baseline game.log to compare against")
+    parser.add_argument("--check", action="store_true", help="fail on regressions relative to --baseline")
+    parser.add_argument("--max-regression-pct", type=float, default=5.0,
+                        help="allowed worsening per metric in --check mode (default: 5)")
     args = parser.parse_args()
+    if args.check and args.baseline is None:
+        parser.error("--check requires --baseline")
+    if not math.isfinite(args.max_regression_pct) or args.max_regression_pct < 0:
+        parser.error("--max-regression-pct must be finite and non-negative")
     try:
-        current = read_log(args.log)
-        baseline = read_log(args.baseline) if args.baseline else None
+        current, metrics, device_errors = read_log(args.log)
+        baseline, baseline_metrics, _ = read_log(args.baseline) if args.baseline else (None, {}, set())
     except OSError as error:
         parser.error(str(error))
+    if args.check:
+        failures = regressions(baseline_metrics, metrics, device_errors, args.max_regression_pct)
+        if failures:
+            print(f"Performance check failed (limit {args.max_regression_pct:g}%): "
+                  + "; ".join(failures), file=sys.stderr)
+            return 1
     if baseline is None:
         for label, value in current.items():
             print(f"- **{label}:** {value}")
@@ -282,8 +328,9 @@ def main():
         for label, value in current.items():
             before, after = (cell.replace("|", r"\|") for cell in (baseline[label], value))
             print(f"| {label} | {before} | {after} |")
+    return 0
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="backslashreplace")
-    main()
+    sys.exit(main())
