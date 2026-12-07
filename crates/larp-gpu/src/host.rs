@@ -6163,7 +6163,7 @@ impl Host {
                     .is_ok()
             };
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
-            tracing::info!(supported, "host device: depth bounds test");
+            tracing::info!(supported, command_list = "ID3D12GraphicsCommandList7", "host device: depth bounds test");
             supported
         })
     }
