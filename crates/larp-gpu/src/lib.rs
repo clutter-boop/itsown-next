@@ -197,10 +197,6 @@ pub fn skip_heap_shift() -> bool {
 pub fn fold_clamps() -> bool {
     larp_shader::fold_clamps()
 }
-/// [`larp_shader::shader_licm`], for the same line.
-pub fn shader_licm() -> bool {
-    larp_shader::shader_licm()
-}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

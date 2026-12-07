@@ -750,7 +750,11 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            // Three device hangs stopped at mesh work with LICM active; two
+            // stopped at the same mesh/pixel pair, which completed in pre-LICM
+            // timings. Only the optimizer tests enable LICM while the cause
+            // remains unknown.
+            self.m.optimise(passes, false);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

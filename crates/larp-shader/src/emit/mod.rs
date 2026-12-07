@@ -220,19 +220,6 @@ pub(crate) fn fold_clamps() -> bool {
     })
 }
 
-/// Whether `bitcode::opt` hoists loop-invariant pure and fixed-read
-/// instructions into dedicated loop preheaders (`LARP_SHADER_LICM`, on by
-/// default; `0` disables).
-pub(crate) fn shader_licm() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_SHADER_LICM")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            != Some("0")
-    })
-}
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

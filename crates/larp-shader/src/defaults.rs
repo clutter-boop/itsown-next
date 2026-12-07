@@ -15,9 +15,3 @@ pub fn skip_heap_shift() -> bool {
 pub fn fold_clamps() -> bool {
     emit::fold_clamps()
 }
-
-/// Whether loop-invariant pure and fixed-read ops are hoisted in
-/// `bitcode::opt` (`LARP_SHADER_LICM`; on by default).
-pub fn shader_licm() -> bool {
-    emit::shader_licm()
-}

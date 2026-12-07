@@ -235,7 +235,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    pub(crate) fn optimise(&mut self, passes: u32, licm: bool) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -245,7 +245,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
-                if passes & (REUSE | FIXED) != 0 && super::super::shader_licm() {
+                if passes & (REUSE | FIXED) != 0 && licm {
                     changed |= self.licm(passes);
                 }
                 if !changed {
@@ -1459,7 +1459,7 @@ mod licm_tests {
             s.m.terminate(header, Term::CondBr(cond, header, exit));
             s.m.terminate(exit, Term::Ret);
 
-            s.m.optimise(REUSE | LOADS | FIXED);
+            s.m.optimise(REUSE | LOADS | FIXED, true);
 
             let expected = if writes { header } else { pre };
             assert!(s.m.blocks[expected].body.contains(&load), "writes={writes}");
@@ -1518,7 +1518,7 @@ mod licm_tests {
         m.terminate(exit, Term::Ret);
 
         let before_pre = m.blocks[pre].body.len();
-        m.optimise(REUSE | FIXED);
+        m.optimise(REUSE | FIXED, true);
 
         // `slot`, `h`, and `_r` (3 instructions) should have been hoisted into `pre`.
         assert_eq!(m.blocks[pre].body.len(), before_pre + 3);
@@ -1586,7 +1586,7 @@ mod licm_tests {
         m.terminate(exit, Term::Ret);
 
         let before_pre = m.blocks[pre].body.len();
-        m.optimise(REUSE | FIXED);
+        m.optimise(REUSE | FIXED, true);
 
         assert_eq!(m.blocks[pre].body.len(), before_pre);
         assert_eq!(m.blocks[body].body.len(), 4);
@@ -1637,7 +1637,7 @@ mod clamp_fold_tests {
         }
         m.terminate(b, Term::Ret);
 
-        m.optimise(DEAD | FOLD | REUSE);
+        m.optimise(DEAD | FOLD | REUSE, false);
 
         // Only one dx.op.binary.i32 call should survive: UMin(x, 100) (shared by outer1 & outer2 via REUSE).
         let binary_calls: Vec<_> = m.blocks[b]
@@ -1671,7 +1671,7 @@ mod clamp_fold_tests {
         m.call(b, f_sink, vec![k_folded]);
         m.terminate(b, Term::Ret);
 
-        m.optimise(FOLD);
+        m.optimise(FOLD, false);
 
         assert!(!m.funcs.iter().any(|f| f.name == "dx.op.binary.i32"));
     }
