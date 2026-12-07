@@ -28,5 +28,9 @@ host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [lints]
 workspace = true
