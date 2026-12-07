@@ -351,6 +351,14 @@ fn on_disk(name: &str) -> bool {
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
 }
 
+/// The size of a written cache entry's blob, not the bytes its pipeline
+/// takes on the card. A queued entry may still fail to be written.
+pub(super) fn disk_bytes(name: &str) -> Option<u64> {
+    let dir = entries()?;
+    let bytes = std::fs::metadata(path_of(&dir, name)).ok()?.len().checked_sub(HEADER as u64)?;
+    (bytes != 0).then_some(bytes)
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.

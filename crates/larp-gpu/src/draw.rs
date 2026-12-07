@@ -3078,8 +3078,9 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        let pipeline = p.pso.id();
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, pipeline as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -3123,13 +3124,12 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+        if self.host_pipeline != pipeline {
+            if !p.pso.bind(list, p) {
+                return false;
+            }
+            self.host_pipeline = pipeline;
             list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
             list.keep(&p.root);
         }
         for stage in &p.stages {

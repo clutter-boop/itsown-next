@@ -228,6 +228,11 @@ pub fn pipeline_retain_slow() -> bool {
 pub fn commit_census() -> bool {
     host::commit_census()
 }
+/// Whether idle host pipelines can be evicted above the card memory target
+/// (on by default), for the startup defaults line.
+pub fn pipeline_eviction() -> bool {
+    pipeline::evict::idle_ms().is_some()
+}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()

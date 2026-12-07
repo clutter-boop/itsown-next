@@ -360,11 +360,16 @@ pub(crate) fn tick() {
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
+    let ms = coarse_ms();
+    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
+}
+
+/// Milliseconds by the clock last moved by [`tick`].
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
         0 => now_ms(),
         ms => ms,
-    };
-    (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
+    }
 }
 
 /// A number no earlier call gave, never 0: what a container of the bind
@@ -518,6 +523,7 @@ fn log_memory() {
     if SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 != 0 {
         return;
     }
+    crate::pipeline::evict::sweep();
     let mb = |bytes: u64| bytes >> 20;
     let census = commit_census();
     let extended = if census { private_working_set_counters() } else { None };
@@ -11218,6 +11224,14 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    /// Holds `thing` for this recording on the first sight of `id`.
+    pub(crate) fn hold_once(&self, id: usize, thing: impl std::any::Any + Send) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(id) {
+            deferred.held.push(Box::new(thing));
+        }
     }
 
     /// The title's occlusion queries on the list (`crate::query`).

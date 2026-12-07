@@ -971,6 +971,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 mod dxil;
+pub(crate) mod evict;
 pub(crate) mod host;
 mod make;
 mod profile;
@@ -1068,6 +1069,7 @@ pub fn wait_until_all_made() {
 
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
+    let _ = evict::idle_ms();
     blobs::prepare_host();
 }
 
