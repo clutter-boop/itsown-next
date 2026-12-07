@@ -4,9 +4,9 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
-//! SyncAfter NONE, are dropped), and its texture entries as texture
+//! entries as global barriers (those that order nothing on the host,
+//! SyncBefore or SyncAfter NONE, are dropped; adjacent identical host
+//! globals are kept once), and its texture entries as texture
 //! barriers on the host textures ([`Read::texture`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
@@ -464,6 +464,18 @@ impl Global {
     }
 }
 
+pub(crate) fn dedup_globals_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DEDUP_GLOBAL_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+static GLOBALS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn dedup_line(frames: f64) {
+    let skipped = GLOBALS_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!("title barriers: {skipped} adjacent duplicate host global barriers skipped ({:.1}/frame)", skipped as f64 / frames);
+}
+
 #[cfg(feature = "diagnostics")]
 const SYNC_NAMES: [(u32, &str); 19] = [
     (0x1, "ALL"),
@@ -565,6 +577,7 @@ pub(crate) struct Read {
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    duplicates: usize,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
     /// borrow.
@@ -604,6 +617,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
+    read.duplicates = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -702,6 +716,15 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
+    /// Within the one host global group, equal adjacent entries have no
+    /// resource, range, or layout of their own and no intervening work.
+    /// Keep the first without merging masks or crossing other barriers.
+    fn dedup_globals(&mut self) {
+        let before = self.kept.len();
+        self.kept.dedup();
+        self.duplicates = before - self.kept.len();
+    }
+
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
     /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
@@ -882,6 +905,11 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
     } else {
         widened
     };
+    let widened = if read.duplicates > 0 {
+        format!("{widened} ({} adjacent duplicate host globals skipped)", read.duplicates)
+    } else {
+        widened
+    };
     text.push_str(&format!(
         " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
         read.kept.len(),
@@ -1008,6 +1036,40 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_only_removes_adjacent_identical_host_globals() {
+        let indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let widened = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let copy = Wait::CopyAfter.global();
+        let distinct = Global { sync: copy.sync, access: [ACCESS_COPY_SOURCE, ACCESS_COMMON] };
+        let mut read = Read::default();
+        for global in [indirect, widened, copy, copy, distinct, copy, indirect] {
+            read.keep(global);
+        }
+        read.widen();
+        read.host_access();
+        read.dedup_globals();
+        assert_eq!(read.kept, [widened, copy, distinct, copy, widened]);
+        assert_eq!(read.duplicates, 2);
+        assert!(read.orders_indirect);
+
+        super::read(0, std::ptr::NonNull::<Group>::dangling().as_ptr().cast(), &mut read);
+        assert!(read.kept.is_empty());
+        assert_eq!(read.duplicates, 0);
+        assert!(!read.orders_indirect);
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1024,6 +1086,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if read.kept.len() > 1 && dedup_globals_on() {
+            read.dedup_globals();
+            if read.duplicates > 0 {
+                GLOBALS_SKIPPED.fetch_add(read.duplicates as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1480,7 +1548,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
-             kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
+             kept as global barriers before deduplication ({:.1} of them given any access, their pair being none a global barrier takes), \
              dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \

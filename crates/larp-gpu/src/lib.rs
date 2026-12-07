@@ -158,6 +158,11 @@ pub fn placed_texture_size() -> bool {
 pub fn staging_reuse_current() -> bool {
     staging::reuse_current()
 }
+/// Whether adjacent identical host global barriers are kept once, for the
+/// startup defaults line.
+pub fn dedup_global_barriers() -> bool {
+    barriers::dedup_globals_on()
+}
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
 pub fn reflex_sleep() -> bool {
