@@ -32,7 +32,7 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
@@ -391,7 +391,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         let began = Instant::now();
-        start(p, REQUESTED);
+        start(p, REQUESTED, None);
         if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -908,13 +908,13 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+fn queue(p: &Arc<Pending>, hot_rank: Option<usize>) {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) != NOT_WARMED {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        start(p, QUEUED, hot_rank);
     }
 }
 
@@ -937,7 +937,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         true
     };
     if queue_live {
-        queue(&p);
+        queue(&p, None);
     }
     p
 }
@@ -968,7 +968,7 @@ fn decide_replay(replayable: bool) {
     };
     if !replayable {
         for p in live {
-            queue(&p);
+            queue(&p, None);
         }
     }
 }
@@ -1028,10 +1028,10 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
+            queue(&p, None);
             queued += 1;
             if variant {
-                queue(&shared(Pending::quad_of(&p)));
+                queue(&shared(Pending::quad_of(&p)), None);
                 variants += 1;
             }
         }
@@ -1064,7 +1064,7 @@ fn listed() {
 /// the driver or a core for seconds once it has started a pipeline. The
 /// title's live creations share these pending objects but do not queue more.
 fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
-    use larp_pipeline::first_use::{Key, prioritize_hot};
+    use larp_pipeline::first_use::{HotInputs, Key, prioritize_hot};
     let selected: HashSet<_> = hot.trace.iter().map(|key| key.base.as_str()).collect();
     let slow = super::retain::selected();
     // Slow history stores the actual PSO key. A quad still replays from
@@ -1097,58 +1097,51 @@ fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
     let bases = keys.iter().map(|key| key.base.as_str()).collect::<HashSet<_>>();
     records.retain(|base, _| bases.contains(base.as_str()));
     let trace: HashSet<_> = hot.trace.iter().collect();
-    let mut hashes = HashSet::new();
-    let mut by_shader = HashMap::<&str, Vec<_>>::new();
+    let mut inputs = HotInputs::default();
     for key in keys {
-        let Some(&entry) = records.get(&key.base) else { continue };
-        for (_, hash) in &entry.shaders {
-            hashes.insert(hash.as_str());
-            // Learned history only ranks work; it must not qualify a
-            // stale first-use trace for the hot gate on its own.
-            if trace.contains(key) {
-                by_shader.entry(hash.as_str()).or_default().push((entry, key.quad));
-            }
-        }
+        inputs.push(records.get(&key.base).into_iter().flat_map(|entry| {
+            entry.shaders.iter().map(|(_, hash)| hash.as_str())
+        }));
     }
-    // A usable entry makes the cap enforceable immediately. Dispatch the
-    // ready prefix of the slow set while the scan reads ordinary trace
-    // inputs: those inputs must not consume the entire shared deadline
-    // before we send the most expensive ready pipeline to a worker.
-    let mut next_slow = 0;
-    let containers = super::created::containers_for(&hashes, &HOT_CLOSED, |hash, stored| {
-        if hot_replayable().is_none()
-            && by_shader.get(hash).is_some_and(|entries| {
-                entries.iter().any(|&(entry, quad)| replay_inputs(entry, quad, stored).is_some())
-            })
-        {
+    // Learned history must not qualify an unusable trace on its own.
+    // As soon as a trace entry validates, send the ready jobs to workers.
+    // Neither a late slow shader nor the rest of the trace should hold
+    // these jobs behind the scan while the shared deadline ticks.
+    let mut before_validation = Vec::new();
+    super::created::containers_for(&inputs.wanted(), &HOT_CLOSED, |hash, stored| {
+        let ready = inputs.found(hash);
+        let ready = if hot_replayable().is_none() {
+            let mut trace_ready = false;
+            before_validation.extend(ready.inspect(|&rank| {
+                let key = &keys[rank];
+                trace_ready = trace_ready
+                    || (trace.contains(key) && replay_inputs(records[&key.base], key.quad, stored).is_some());
+            }));
+            if !trace_ready {
+                return;
+            }
             HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
             decide_replay(true);
-        }
-        while hot_replayable() == Some(true) && next_slow < slow_count && !HOT_CLOSED.load(Ordering::Relaxed) {
-            let key = &keys[next_slow];
-            let entry = records[&key.base];
-            if !entry.shaders.iter().all(|(_, hash)| stored.contains_key(hash)) {
+            let mut ready = std::mem::take(&mut before_validation);
+            ready.sort_unstable();
+            ready
+        } else {
+            ready.collect()
+        };
+        for rank in ready {
+            if HOT_CLOSED.load(Ordering::Relaxed) {
                 break;
             }
-            queue_hot(hot, entry, key.quad, stored);
-            next_slow += 1;
+            let key = &keys[rank];
+            queue_hot(hot, rank, records[&key.base], key.quad, stored);
         }
     });
-    if hot_replayable() != Some(true) {
-        return false;
-    }
-    for key in &keys[next_slow..] {
-        if HOT_CLOSED.load(Ordering::Relaxed) {
-            break;
-        }
-        let Some(entry) = records.get(&key.base) else { continue };
-        queue_hot(hot, entry, key.quad, &containers);
-    }
-    true
+    hot_replayable() == Some(true)
 }
 
 fn queue_hot(
     hot: &profile::Hot,
+    rank: usize,
     entry: &super::created::Listed,
     quad: bool,
     containers: &HashMap<String, Vec<u8>>,
@@ -1166,7 +1159,7 @@ fn queue_hot(
     if let Some(made) = p.made.get() {
         hot.finished(&p.key, made.pipeline.is_some());
     } else {
-        queue(&p);
+        queue(&p, Some(rank));
     }
 }
 
@@ -1249,7 +1242,8 @@ fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if !HOT_CLOSED.swap(true, Ordering::Relaxed) {
         let mut cancelled = 0;
-        for p in queue.queued.drain(..) {
+        let hot = std::mem::take(&mut queue.hot);
+        for p in queue.queued.drain(..).chain(hot.into_values()) {
             if p.queue_state.load(Ordering::Relaxed) == QUEUED {
                 p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                 cancelled += 1;
@@ -1516,6 +1510,7 @@ const MAKING: u8 = 3;
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
+    hot: BTreeMap<usize, Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -1523,13 +1518,14 @@ impl Queue {
     const fn new() -> Self {
         Self {
             queued: VecDeque::new(),
+            hot: BTreeMap::new(),
             requested: VecDeque::new(),
         }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+    fn push(&mut self, p: &Arc<Pending>, priority: u8, hot_rank: Option<usize>) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1537,6 +1533,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if let Some(rank) = hot_rank {
+            self.hot.insert(rank, p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -1551,7 +1549,9 @@ impl Queue {
         let (p, speculative) = if let Some(p) = requested {
             (p, false)
         } else {
-            let p = std::iter::from_fn(|| self.queued.pop_front())
+            // A better-ranked job that became ready later can overtake
+            // speculative work still queued, not work already in flight.
+            let p = std::iter::from_fn(|| self.hot.pop_first().map(|(_, p)| p).or_else(|| self.queued.pop_front()))
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
             (p, true)
         };
@@ -1565,7 +1565,7 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8, hot_rank: Option<usize>) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED
@@ -1583,7 +1583,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority == QUEUED && HOT_CLOSED.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push(p, priority, hot_rank) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }

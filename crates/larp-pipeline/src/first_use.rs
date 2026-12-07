@@ -101,6 +101,38 @@ pub fn prioritize_hot(profile: &[Key], mut slow: Vec<(Key, u64)>) -> (Vec<Key>, 
     (keys, slow_count)
 }
 
+/// Track the last required shader for each entry, by rank. The container
+/// store streams each hash once; unrelated and incomplete entries must
+/// not hold up a pipeline whose inputs are already available.
+#[derive(Default)]
+pub struct HotInputs<'a> {
+    by_shader: HashMap<&'a str, Vec<usize>>,
+    missing: Vec<usize>,
+}
+
+impl<'a> HotInputs<'a> {
+    pub fn push(&mut self, hashes: impl IntoIterator<Item = &'a str>) {
+        let rank = self.missing.len();
+        let mut count = 0;
+        for hash in hashes {
+            self.by_shader.entry(hash).or_default().push(rank);
+            count += 1;
+        }
+        self.missing.push(count);
+    }
+
+    pub fn wanted(&self) -> HashSet<&'a str> {
+        self.by_shader.keys().copied().collect()
+    }
+
+    pub fn found(&mut self, hash: &str) -> impl Iterator<Item = usize> + '_ {
+        self.by_shader.remove(hash).into_iter().flatten().filter(|&rank| {
+            self.missing[rank] -= 1;
+            self.missing[rank] == 0
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Profile {
     pub before: Vec<Key>,
@@ -197,6 +229,22 @@ mod tests {
         assert_eq!(&plan[..4], &[profile[2].clone(), quad, profile[0].clone(), profile[1].clone()]);
         assert_eq!(&plan[4..], &profile[3..limit - 1]);
         assert_eq!(prioritize_hot(&profile, Vec::new()), (profile, 0));
+    }
+
+    #[test]
+    fn hot_inputs_release_ready_trace_and_slow_entries_before_a_missing_slow_shader() {
+        let mut inputs = HotInputs::default();
+        inputs.push(["shared", "late"]); // highest-ranked slow key
+        inputs.push(["shared"]);        // next slow key
+        inputs.push([]);                // absent creation
+        inputs.push(["shared"]);        // first-use key
+        inputs.push(["trace"]);         // another first-use key
+
+        assert_eq!(inputs.wanted(), HashSet::from(["shared", "late", "trace"]));
+        assert_eq!(inputs.found("shared").collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(inputs.found("trace").collect::<Vec<_>>(), [4]);
+        assert_eq!(inputs.found("shared").next(), None);
+        assert_eq!(inputs.found("late").collect::<Vec<_>>(), [0]);
     }
 
     #[test]
