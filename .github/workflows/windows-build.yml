@@ -14,10 +14,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      # Keep the package selection identical so portable replay reuses the same Cargo artifacts.
+      RUST_TEST_PACKAGES: >-
+        -p larp-shader -p larp-core -p larp-pe -p larp-formats
+        -p larp-pipeline -p larp-game -p larp-gpu -p larp-hle
     steps:
       # A plain clone of the branch being built: the repository uses SHA-256
       # object names, which actions/checkout cannot fetch ("couldn't find
@@ -54,14 +63,13 @@ jobs:
       - name: Check the diagnostics build
         run: cargo +stable-x86_64-pc-windows-msvc check -p larp --features diagnostics
 
-      - name: Rust tests (portable and layer bookkeeping)
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader -p larp-core -p larp-pe -p larp-formats -p larp-pipeline -p larp-game -p larp-gpu -p larp-hle
+      - name: Rust tests (including shader codegen budgets and portable corpus self-test)
+        run: |
+          $packages = $env:RUST_TEST_PACKAGES.Split(' ')
+          cargo +stable-x86_64-pc-windows-msvc test --release --locked @packages -- --show-output
 
       - name: Performance summary tests
         run: python -B -m unittest discover -s tools
-
-      - name: Shader codegen performance tests
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test perf_codegen -- --nocapture
 
       - name: Provision current WARP and D3D12 debug layers
         run: ./tools/install-test-warp.ps1 -Toolchain stable-x86_64-pc-windows-msvc
@@ -80,9 +88,6 @@ jobs:
       - name: WARP shader performance tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_perf -- --nocapture
 
-      - name: Shader corpus replay self-test
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay_self_test --nocapture
-
       - name: WARP shader corpus replay self-test
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay_self_test --nocapture
 
@@ -97,7 +102,9 @@ jobs:
 
       - name: Replay private shader corpus
         if: env.LARP_SHADER_CORPUS_DIR != ''
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay --nocapture
+        run: |
+          $packages = $env:RUST_TEST_PACKAGES.Split(' ')
+          cargo +stable-x86_64-pc-windows-msvc test --release --locked @packages --test corpus_replay -- --exact corpus_replay --nocapture
 
       - name: Replay private shader corpus on WARP
         if: ${{ !cancelled() && env.LARP_SHADER_CORPUS_DIR != '' }}
