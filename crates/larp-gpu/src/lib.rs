@@ -154,6 +154,11 @@ pub fn heap_pass_submit() -> bool {
 pub fn placed_texture_size() -> bool {
     texevents::placed_size_enabled()
 }
+/// Whether the alias pool shares its host copies on cards within the
+/// budget threshold, for the startup defaults line.
+pub fn alias_share_enabled() -> bool {
+    cardmem::alias_share_enabled()
+}
 /// Whether the current staging arena is used again from its start once
 /// the card has finished with it, before a new one is made (`staging`; on
 /// by default), for the same line.
@@ -164,6 +169,10 @@ pub fn staging_reuse_current() -> bool {
 /// startup defaults line.
 pub fn dedup_global_barriers() -> bool {
     barriers::dedup_globals_on()
+}
+/// Whether redundant post-build UAV barriers are skipped, for the startup defaults line.
+pub fn rt_skip_idle_barrier() -> bool {
+    rt::skip_idle_barrier()
 }
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
