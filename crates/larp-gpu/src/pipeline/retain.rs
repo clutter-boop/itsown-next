@@ -1,11 +1,11 @@
 //! A full gate already visits earlier creations, but most graphics jobs
 //! only validate that a blob exists and leave no live PSO. A blob hit
 //! still needs a driver create on the first draw. Rebuild only the worst
-//! measured gameplay offenders at the next full gate, and keep those
-//! alive. This is not a proof that caches are warm and does not widen
-//! hot replay, or put new speculative work in gameplay.
+//! measured gameplay offenders at the next gate, and keep those alive.
+//! In hot replay they share the existing count and time budget. This is
+//! not a proof that caches are warm or a reason to run more speculative
+//! work in gameplay.
 
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -16,7 +16,7 @@ struct History {
     path: PathBuf,
     /// Immutable during a run; only the existing writer publishes new
     /// observations for the following launch.
-    selected: HashSet<String>,
+    selected: Slow,
     observed: Mutex<(Slow, bool)>,
     writer: Mutex<()>,
 }
@@ -39,13 +39,12 @@ pub(super) fn load() {
     let slow = std::fs::File::open(&path).and_then(|file| {
         file.take(Slow::MAX_BYTES as u64 + 1).read_to_string(&mut text)
     }).ok().filter(|&len| len <= Slow::MAX_BYTES).map(|_| Slow::decode(&text)).unwrap_or_default();
-    let selected: HashSet<_> = slow.keys().map(str::to_owned).collect();
-    tracing::info!(selected = selected.len(), "pipeline warmup: loaded slow graphics history");
-    let _ = HISTORY.set(History { path, selected, observed: Mutex::new((slow, false)), writer: Mutex::new(()) });
+    tracing::info!(selected = slow.len(), "pipeline warmup: loaded slow graphics history");
+    let _ = HISTORY.set(History { path, selected: slow.clone(), observed: Mutex::new((slow, false)), writer: Mutex::new(()) });
 }
 
-pub(super) fn selected(key: &str) -> bool {
-    HISTORY.get().is_some_and(|history| history.selected.contains(key))
+pub(super) fn selected() -> Option<&'static Slow> {
+    HISTORY.get().map(|history| &history.selected).filter(|slow| !slow.is_empty())
 }
 
 pub(super) fn note(key: &str, us: u64) {

@@ -41,14 +41,27 @@ impl Window {
 }
 
 pub(super) struct Hot {
-    pub(super) keys: Vec<Key>,
-    done: HashMap<String, AtomicBool>,
+    pub(super) trace: Vec<Key>,
+    plan: OnceLock<HotPlan>,
     pub(super) ready: AtomicU64,
     pub(super) failed: AtomicU64,
 }
 
+struct HotPlan {
+    keys: Vec<Key>,
+    done: HashMap<String, AtomicBool>,
+    slow_count: usize,
+}
+
 impl Hot {
-    fn new(keys: Vec<Key>) -> Option<Self> {
+    fn new(trace: Vec<Key>) -> Self {
+        Self { trace, plan: OnceLock::new(), ready: AtomicU64::new(0), failed: AtomicU64::new(0) }
+    }
+
+    /// The history feeder resolves learned keys before validating replay.
+    /// Publish one immutable plan for both the workers and the gate, so
+    /// promoted entries are counted and retained just like trace entries.
+    pub(super) fn publish_plan(&self, keys: Vec<Key>, slow_count: usize) -> Option<&[Key]> {
         let done: HashMap<_, _> = keys.iter().map(|key| {
             let host = if key.quad { super::make::quad_key(&key.base) } else { key.base.clone() };
             (host, AtomicBool::new(false))
@@ -56,15 +69,24 @@ impl Hot {
         if done.len() != keys.len() {
             return None;
         }
-        Some(Self { keys, done, ready: AtomicU64::new(0), failed: AtomicU64::new(0) })
+        self.plan.set(HotPlan { keys, done, slow_count }).ok()?;
+        Some(&self.plan.get()?.keys)
+    }
+
+    pub(super) fn selected(&self) -> usize {
+        self.plan.get().map_or(self.trace.len(), |plan| plan.keys.len())
+    }
+
+    pub(super) fn selected_slow(&self) -> usize {
+        self.plan.get().map_or(0, |plan| plan.slow_count)
     }
 
     pub(super) fn contains(&self, key: &str) -> bool {
-        self.done.contains_key(key)
+        self.plan.get().is_some_and(|plan| plan.done.contains_key(key))
     }
 
     pub(super) fn finished(&self, key: &str, ready: bool) {
-        if let Some(done) = self.done.get(key)
+        if let Some(done) = self.plan.get().and_then(|plan| plan.done.get(key))
             && !done.swap(true, Relaxed)
         {
             let count = if ready { &self.ready } else { &self.failed };
@@ -73,7 +95,7 @@ impl Hot {
     }
 
     pub(super) fn remaining(&self) -> u64 {
-        (self.keys.len() as u64).saturating_sub(self.ready.load(Relaxed) + self.failed.load(Relaxed))
+        (self.selected() as u64).saturating_sub(self.ready.load(Relaxed) + self.failed.load(Relaxed))
     }
 }
 
@@ -163,7 +185,7 @@ pub(super) fn prepare() {
     let path = profile_path(shaders, &s.build, crate::pix::capturing(), counted_sites);
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
-            .and_then(|text| Profile::decode_for_cache(&text, &identity)).and_then(Hot::new)
+            .and_then(|text| Profile::decode_for_cache(&text, &identity)).map(Hot::new)
     } else {
         None
     };

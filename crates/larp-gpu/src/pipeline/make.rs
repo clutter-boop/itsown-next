@@ -187,7 +187,8 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         let replay = profile::hot();
         let hot = replay.filter(|hot| hot.contains(&self.key));
-        let retain = replay.is_none() && super::retain::selected(&self.key);
+        let retain = (replay.is_none() || hot.is_some())
+            && super::retain::selected().is_some_and(|slow| slow.cost(&self.key).is_some());
         let warming = hot.is_none() && !retain && !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -222,16 +223,16 @@ impl Pending {
             let ready = made.is_some();
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(ready), Ordering::Relaxed);
-            if retain && ready && !compute {
-                RETAINED_SLOW.fetch_add(1, Ordering::Relaxed);
-            }
             let _ = self.made.set(Made {
                 pipeline: made,
                 times: BUILD_TIMES.get(),
                 total: began.elapsed(),
                 inline,
             });
-            if let Some(hot) = hot {
+            if retain && ready && !compute {
+                RETAINED_SLOW.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(hot) = replay {
                 hot.finished(&self.key, ready);
             }
         } else {
@@ -1056,55 +1057,117 @@ fn listed() {
     progress();
 }
 
-/// Replays exact first uses in the recorded order, including only the quad
-/// variants the last run really asked for. The remaining creations stay on
-/// disk, not in a second work queue: even a below-normal thread can occupy
+/// Replays exact slow gameplay keys first, then exact first uses in the
+/// recorded order, including only quad variants the title really asked for.
+/// The remaining creations stay on disk, not in a second work queue:
+/// even a below-normal thread can occupy
 /// the driver or a core for seconds once it has started a pipeline. The
 /// title's live creations share these pending objects but do not queue more.
 fn listed_hot(hot: &profile::Hot, list: &[super::created::Listed]) -> bool {
-    let selected: HashSet<_> = hot.keys.iter().map(|key| key.base.as_str()).collect();
+    use larp_pipeline::first_use::{Key, prioritize_hot};
+    let selected: HashSet<_> = hot.trace.iter().map(|key| key.base.as_str()).collect();
+    let slow = super::retain::selected();
+    // Slow history stores the actual PSO key. A quad still replays from
+    // its base creation record; the durable list of used quads lets us find
+    // its key without hashing variants for the entire creation history.
+    let quads = slow.map(|_| super::created::quads()).unwrap_or_default();
+    let mut learned = Vec::new();
     let mut records = HashMap::new();
     for entry in list {
-        let key = entry.key();
-        if selected.contains(key.as_str()) {
-            records.insert(key, entry);
+        let base = entry.key();
+        let mut keep = selected.contains(base.as_str());
+        if let Some(slow) = slow
+            && !matches!(entry.shaders.as_slice(), [(stage, _)] if *stage == "compute")
+        {
+            if let Some(cost) = slow.cost(&base) {
+                learned.push((Key { base: base.clone(), quad: false }, cost));
+                keep = true;
+            }
+            if quads.contains(&base) && let Some(cost) = slow.cost(&quad_key(&base)) {
+                learned.push((Key { base: base.clone(), quad: true }, cost));
+                keep = true;
+            }
+        }
+        if keep {
+            records.insert(base, entry);
         }
     }
+    let (keys, slow_count) = prioritize_hot(&hot.trace, learned);
+    let Some(keys) = hot.publish_plan(keys, slow_count) else { return false };
+    let bases = keys.iter().map(|key| key.base.as_str()).collect::<HashSet<_>>();
+    records.retain(|base, _| bases.contains(base.as_str()));
+    let trace: HashSet<_> = hot.trace.iter().collect();
+    let mut hashes = HashSet::new();
     let mut by_shader = HashMap::<&str, Vec<_>>::new();
-    for key in &hot.keys {
+    for key in keys {
         let Some(&entry) = records.get(&key.base) else { continue };
         for (_, hash) in &entry.shaders {
-            by_shader.entry(hash.as_str()).or_default().push((entry, key.quad));
+            hashes.insert(hash.as_str());
+            // Learned history only ranks work; it must not qualify a
+            // stale first-use trace for the hot gate on its own.
+            if trace.contains(key) {
+                by_shader.entry(hash.as_str()).or_default().push((entry, key.quad));
+            }
         }
     }
-    let hashes = by_shader.keys().copied().collect();
-    // Only the gate decision follows disk order. A usable entry makes the
-    // cap enforceable immediately; actual jobs still follow first-use order.
+    // A usable entry makes the cap enforceable immediately. Dispatch the
+    // ready prefix of the slow set while the scan reads ordinary trace
+    // inputs: those inputs must not consume the entire shared deadline
+    // before we send the most expensive ready pipeline to a worker.
+    let mut next_slow = 0;
     let containers = super::created::containers_for(&hashes, &HOT_CLOSED, |hash, stored| {
         if hot_replayable().is_none()
-            && by_shader[hash].iter().any(|&(entry, quad)| replay_inputs(entry, quad, stored).is_some())
+            && by_shader.get(hash).is_some_and(|entries| {
+                entries.iter().any(|&(entry, quad)| replay_inputs(entry, quad, stored).is_some())
+            })
         {
             HOT_DEFERRED.store(list.len().saturating_sub(records.len()) as u64, Ordering::Relaxed);
             decide_replay(true);
+        }
+        while hot_replayable() == Some(true) && next_slow < slow_count && !HOT_CLOSED.load(Ordering::Relaxed) {
+            let key = &keys[next_slow];
+            let entry = records[&key.base];
+            if !entry.shaders.iter().all(|(_, hash)| stored.contains_key(hash)) {
+                break;
+            }
+            queue_hot(hot, entry, key.quad, stored);
+            next_slow += 1;
         }
     });
     if hot_replayable() != Some(true) {
         return false;
     }
-    for key in &hot.keys {
+    for key in &keys[next_slow..] {
         if HOT_CLOSED.load(Ordering::Relaxed) {
             break;
         }
         let Some(entry) = records.get(&key.base) else { continue };
-        let Some((shaders, graphics)) = replay_inputs(entry, key.quad, &containers) else { continue };
-        let base = shared(Pending::new(shaders, graphics));
-        if key.quad {
-            queue(&shared(Pending::quad_of(&base)));
-        } else {
-            queue(&base);
-        }
+        queue_hot(hot, entry, key.quad, &containers);
     }
     true
+}
+
+fn queue_hot(
+    hot: &profile::Hot,
+    entry: &super::created::Listed,
+    quad: bool,
+    containers: &HashMap<String, Vec<u8>>,
+) {
+    let Some((shaders, graphics)) = replay_inputs(entry, quad, containers) else { return };
+    let base = shared(Pending::new(shaders, graphics));
+    let p = if quad {
+        shared(Pending::quad_of(&base))
+    } else {
+        base
+    };
+    // A title draw can have completed this pipeline before the feeder
+    // published the plan. Count it once without rebuilding; a concurrent
+    // maker also reports completion after publishing its result.
+    if let Some(made) = p.made.get() {
+        hot.finished(&p.key, made.pipeline.is_some());
+    } else {
+        queue(&p);
+    }
 }
 
 fn replay_inputs(
@@ -1199,8 +1262,8 @@ fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
 }
 
 fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
-    let (selected, ready, failed) = profile::hot().map_or((0, 0, 0), |hot| {
-        (hot.keys.len(), hot.ready.load(Ordering::Relaxed), hot.failed.load(Ordering::Relaxed))
+    let (selected, ready, failed, selected_slow_graphics) = profile::hot().map_or((0, 0, 0, 0), |hot| {
+        (hot.selected(), hot.ready.load(Ordering::Relaxed), hot.failed.load(Ordering::Relaxed), hot.selected_slow())
     });
     // The interval meter can miss the tail of either gate. Keep its
     // samples independent and report process totals at the release.
@@ -1217,6 +1280,7 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
         selected,
         ready,
         failed,
+        selected_slow_graphics,
         retained_slow_graphics_total = RETAINED_SLOW.load(Ordering::Relaxed),
         finished_jobs = FINISHED.load(Ordering::Relaxed),
         deferred_listed = HOT_DEFERRED.load(Ordering::Relaxed),
@@ -1326,9 +1390,9 @@ fn progress() {
                         crate::overlay::hide_top();
                     }
                     batch_from = FINISHED.load(Ordering::Relaxed);
-                } else if shown != Some((hot.ready.load(Ordering::Relaxed), hot.keys.len() as u64)) {
+                } else if shown != Some((hot.ready.load(Ordering::Relaxed), hot.selected() as u64)) {
                     let ready = hot.ready.load(Ordering::Relaxed);
-                    let selected = hot.keys.len() as u64;
+                    let selected = hot.selected() as u64;
                     shown = Some((ready, selected));
                     crate::overlay::show_at_top(progress_panel(ready, selected));
                 }

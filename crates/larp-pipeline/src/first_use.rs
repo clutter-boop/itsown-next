@@ -13,7 +13,7 @@ pub const AFTER_LIMIT: usize = 2048;
 /// creation history. Only exact keys with measured in-play waits qualify;
 /// retain the worst waits rather than letting a busy route replace them
 /// with a long tail of smaller hitches.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Slow(HashMap<String, u64>);
 
 impl Slow {
@@ -41,8 +41,20 @@ impl Slow {
         true
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+
+    pub fn cost(&self, key: &str) -> Option<u64> {
+        self.0.get(key).copied()
     }
 
     pub fn decode(text: &str) -> Self {
@@ -72,6 +84,21 @@ impl Slow {
 pub struct Key {
     pub base: String,
     pub quad: bool,
+}
+
+/// Use the existing budget, not a second batch: replay the learned
+/// graphics keys by descending wait, then fill from the trace in first-use
+/// order. A learned quad is not a duplicate of its unmasked base.
+pub fn prioritize_hot(profile: &[Key], mut slow: Vec<(Key, u64)>) -> (Vec<Key>, usize) {
+    slow.sort_unstable_by(|(a, x), (b, y)| y.cmp(x).then_with(|| (&a.base, a.quad).cmp(&(&b.base, b.quad))));
+    let mut seen = HashSet::new();
+    let limit = BEFORE_LIMIT + AFTER_LIMIT;
+    let mut keys: Vec<_> = slow.iter().map(|(key, _)| key).filter(|key| seen.insert(*key))
+        .take(limit).cloned().collect();
+    let slow_count = keys.len();
+    let remaining = limit - slow_count;
+    keys.extend(profile.iter().filter(|key| seen.insert(*key)).take(remaining).cloned());
+    (keys, slow_count)
 }
 
 #[derive(Default)]
@@ -155,6 +182,21 @@ mod tests {
         assert_eq!(decoded.0, slow.0);
         assert_eq!(decoded.keys().count(), Slow::LIMIT);
         assert!(!decoded.0.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn hot_replay_prioritizes_slow_exact_keys_without_growing_the_budget() {
+        let limit = BEFORE_LIMIT + AFTER_LIMIT;
+        let profile: Vec<_> = (0..limit).map(|i| Key { base: format!("{i:032x}"), quad: false }).collect();
+        let quad = Key { base: profile[1].base.clone(), quad: true };
+        let (plan, slow_count) = prioritize_hot(&profile, vec![
+            (quad.clone(), 40), (profile[2].clone(), 60), (profile[2].clone(), 50),
+        ]);
+        assert_eq!(slow_count, 2);
+        assert_eq!(plan.len(), limit);
+        assert_eq!(&plan[..4], &[profile[2].clone(), quad, profile[0].clone(), profile[1].clone()]);
+        assert_eq!(&plan[4..], &profile[3..limit - 1]);
+        assert_eq!(prioritize_hot(&profile, Vec::new()), (profile, 0));
     }
 
     #[test]
