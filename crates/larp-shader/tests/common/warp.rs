@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-// Agility is private to these two test binaries, not the library or runner.
+// Agility is private to the WARP test binaries, not the library or runner.
 #[cfg(target_env = "msvc")]
 std::arch::global_asm!(
     r#".section .drectve,"yn""#,

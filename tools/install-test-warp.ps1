@@ -11,12 +11,16 @@ $cargoArgs = @()
 if ($Toolchain) {
     $cargoArgs += "+$Toolchain"
 }
-$tests = @('warp_stability', 'warp_perf')
+$tests = @('warp_stability', 'warp_perf', 'warp_corpus_replay')
+$cargoArgs += @('test', '--release', '--locked', '-p', 'larp-shader', '--features', 'host', '--no-run', '--message-format=json')
+foreach ($test in $tests) {
+    $cargoArgs += @('--test', $test)
+}
 $artifacts = & {
     # Windows PowerShell can wrap native stderr as non-terminating errors;
     # Cargo's status and warning lines do not mean the build failed.
     $ErrorActionPreference = 'Continue'
-    & cargo @cargoArgs test --release --locked -p larp-shader --features host --test warp_stability --test warp_perf --no-run --message-format=json
+    & cargo @cargoArgs
 }
 if ($LASTEXITCODE -ne 0) {
     $artifacts | ForEach-Object { (ConvertFrom-Json -InputObject $_).message.rendered }
