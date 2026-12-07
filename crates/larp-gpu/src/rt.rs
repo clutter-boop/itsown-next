@@ -247,7 +247,11 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    tracing::info!(
+        mb = size >> 20,
+        instance_miss_counts = cfg!(feature = "diagnostics"),
+        "host ray tracing: on, the triangles' positions are copied into a pool"
+    );
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -275,7 +279,8 @@ fn make_ready() -> Option<Ready> {
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let source = instances_source(cfg!(feature = "diagnostics"));
+    let instances = pass(device, "instances with their copies", &source, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -3626,8 +3631,7 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+fn compile_pass(what: &str, source: &str) -> Option<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3655,7 +3659,12 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
         return None;
     }
-    let code = code?;
+    code
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let code = compile_pass(what, source)?;
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -3776,7 +3785,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted in diagnostics.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -3786,7 +3795,9 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
+#if INSTANCE_MISS_COUNTS
 RWByteAddressBuffer misses : register(u1);
+#endif
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
@@ -3821,8 +3832,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
+#if INSTANCE_MISS_COUNTS
             uint was;
             misses.InterlockedAdd(0, 1u, was);
+#endif
         }
     }
     outb.Store4(64u * i, d0);
@@ -3832,6 +3845,27 @@ void main(uint3 id : SV_DispatchThreadID) {
     arrayb.Store(4u * i, copy);
 }
 ";
+
+fn instances_source(diagnostics: bool) -> String {
+    format!("#define INSTANCE_MISS_COUNTS {}\n{INSTANCES}", u8::from(diagnostics))
+}
+
+#[test]
+fn instance_miss_atomic_is_diagnostics_only() {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DDisassemble;
+
+    for diagnostics in [false, true] {
+        let code = compile_pass("instances with their copies", &instances_source(diagnostics)).expect("instance shader");
+        // SAFETY: both buffers are live blobs, and the disassembler needs no comments.
+        let has_atomic = unsafe {
+            let text = D3DDisassemble(code.GetBufferPointer(), code.GetBufferSize(), 0, PCSTR::null())
+                .expect("disassemble instance shader");
+            let bytes = std::slice::from_raw_parts(text.GetBufferPointer().cast::<u8>(), text.GetBufferSize());
+            String::from_utf8_lossy(bytes).contains("atomic_iadd")
+        };
+        assert_eq!(has_atomic, diagnostics);
+    }
+}
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
