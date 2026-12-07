@@ -507,12 +507,17 @@ pub(crate) fn second() {
 
 fn pipeline_line() {
     let [graphics, compute] = LIVE_PIPELINES.each_ref().map(|n| n.load(Ordering::Relaxed));
-    let [containers, container_bytes, translations, translated_bytes] = crate::pipeline::kept();
+    let [containers, container_bytes, translations, translated_bytes, stored_bytes] = crate::pipeline::kept();
+    let stored = if crate::compress_dxil() {
+        format!(", {:.1} MB stored in RAM", stored_bytes as f64 / (1 << 20) as f64)
+    } else {
+        String::new()
+    };
     let untagged = UNTAGGED_PIPELINES.load(Ordering::Relaxed);
     tracing::info!(
         "pipeline memory: {graphics} graphics and mesh host pipelines and {compute} compute host pipelines live \
          (driver bytes not known, {untagged} tag refusals since the start); the layer keeps {containers} shader \
-         containers ({:.1} MB) and {translations} translations ({:.1} MB of host code)",
+         containers ({:.1} MB) and {translations} translations ({:.1} MB of host code{stored})",
         container_bytes as f64 / (1 << 20) as f64,
         translated_bytes as f64 / (1 << 20) as f64,
     );
