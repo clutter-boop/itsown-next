@@ -92,15 +92,16 @@ automatically pairs the two named crash shaders when both are present
 and there is no `pairs.txt`. A root-level `baseline.json`, if present,
 enables the portable codegen baseline check.
 
-**Small corpus (recommended).** Base64-encode the gzip tar and split the
-text into two nonempty parts, each under 32,000 characters to fit in a
-Windows environment variable. Set the
-repository Actions secrets `LARP_SHADER_CORPUS_TAR_GZ_B64` (first part)
-and `LARP_SHADER_CORPUS_TAR_GZ_B64_2` (second part). Paste each part as a
-single line in GitHub, or use stdin with the GitHub CLI as shown below.
-The workflow joins the parts in order and ignores the base64 input if
-either part is missing. Replace the path with a private corpus folder
-containing only the inputs to share.
+**Small corpus (recommended).** Base64-encode the gzip tar. If the full
+value is under 32,000 characters, set only `LARP_SHADER_CORPUS_TAR_GZ_B64`.
+For a larger value, split it between `LARP_SHADER_CORPUS_TAR_GZ_B64`
+(first part) and `LARP_SHADER_CORPUS_TAR_GZ_B64_2` (second part). Keep
+each part under 32,000 characters for Windows environment variables,
+even though GitHub allows 48 KB per secret. The workflow joins the
+parts in order; a second part without the first or a truncated archive
+fails CI. Paste each value as a single line in GitHub, or use stdin with
+the GitHub CLI as shown below for a split archive. Replace the path with
+a private corpus folder containing only the inputs to share.
 
 ```bash
 (
@@ -124,7 +125,7 @@ containing only the inputs to share.
 private HTTPS endpoint. Set the Actions secret `LARP_SHADER_CORPUS_URL`
 to that endpoint and, if it requires a bearer token, set
 `LARP_SHADER_CORPUS_TOKEN` to a read-only token for the archive. Leave
-at least one of the two base64 secrets unset to use the URL fallback.
+both base64 secrets unset to use the URL fallback.
 Do not use a public URL or an expiring Actions artifact. An archive
 that is configured but cannot be fetched or contains no `.cdxil` files
 fails CI instead of silently skipping.
