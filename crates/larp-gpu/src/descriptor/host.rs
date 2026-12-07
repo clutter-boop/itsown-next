@@ -1251,6 +1251,12 @@ impl HostHeap {
         std::mem::take(&mut *changed).into_iter().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn warp_reread_buffers(&self) {
+        let slots = self.buffer_slots();
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+    }
+
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]

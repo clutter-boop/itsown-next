@@ -23,9 +23,14 @@ const SIZES: [usize; 3] = [256, 4096, 16_384];
 const WATCHDOG: Duration = Duration::from_secs(60);
 
 static PREPARATIONS: Mutex<Vec<(usize, bool, Duration)>> = Mutex::new(Vec::new());
+static DISCOVERY: Mutex<Vec<(Duration, usize, usize)>> = Mutex::new(Vec::new());
 
 pub(crate) fn note_preparation(queue: usize, elapsed: Duration) {
     PREPARATIONS.lock().unwrap().push((queue, crate::submitter::here(), elapsed));
+}
+
+pub(crate) fn note_discovery(elapsed: Duration, slots: usize, spans: usize) {
+    DISCOVERY.lock().unwrap().push((elapsed, slots, spans));
 }
 
 #[test]
@@ -125,7 +130,7 @@ fn make_queue(kind: u32) -> Title {
     Title::make::<ID3D12CommandQueue>(|iid, out| queue::create(null(), (&raw const desc).cast(), iid, out))
 }
 
-fn make_heap() -> Title {
+fn make_heap(count: u32) -> Title {
     #[repr(C)]
     struct Desc {
         base: D3D12_DESCRIPTOR_HEAP_DESC,
@@ -134,7 +139,7 @@ fn make_heap() -> Title {
     let desc = Desc {
         base: D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 64,
+            NumDescriptors: count,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         },
@@ -398,6 +403,109 @@ fn assert_no_debug_errors(device: &ID3D12Device) {
     assert!(errors.is_empty(), "D3D12 debug layer errors: {errors:#?}");
 }
 
+fn heap_pass_case(threaded: bool) {
+    const BUFFERS: u32 = 64;
+    const VIEWS_PER_BUFFER: u32 = 16;
+    const VIEWS: u32 = BUFFERS * VIEWS_PER_BUFFER;
+    const PASSES: u64 = 32;
+
+    let host = host::host().unwrap();
+    let title_heap = make_heap(VIEWS);
+    let heap = descriptor::heap(title_heap.0);
+    assert!(heap.owned());
+    let descriptors = heap.host().unwrap();
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let desc = crate::poolheap::buffer_desc(4096);
+    let resources: Vec<_> = (0..BUFFERS).map(|_| Title::make::<ID3D12Resource>(|iid, out| {
+        crate::resource::create_committed(
+            null(), (&raw const properties).cast(), 0, (&raw const desc).cast(),
+            D3D12_RESOURCE_STATE_COMMON.0 as u32, null(), iid, out,
+        )
+    })).collect();
+    let write = |slot: u32, first: u32| {
+        // Xbox's buffer SRV words have the host layout, including padding
+        // before FirstElement. Each view covers 256 bytes of its buffer.
+        let words = [DXGI_FORMAT_R32_UINT.0 as u32, D3D12_SRV_DIMENSION_BUFFER.0 as u32,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, first, 0, 64, 0, 0, 0];
+        descriptor::create_srv(null(), resources[(slot / VIEWS_PER_BUFFER) as usize].0,
+            &words, heap.handle(slot).unwrap());
+    };
+    for slot in 0..VIEWS {
+        write(slot, (slot % VIEWS_PER_BUFFER) * 64);
+    }
+
+    let queue = make_queue(0);
+    let alloc = Title::make::<ID3D12CommandAllocator>(|iid, out| list::create_allocator(null(), 0, iid, out));
+    let list = Title::make::<ID3D12GraphicsCommandList>(|iid, out|
+        list::create_list(null(), 0, 0, alloc.0, null(), iid, out));
+    let done = Title::make::<ID3D12Fence>(|iid, out| fence::create(null(), 0, 0, iid, out));
+    let source = buffer(&host.device, 256, false);
+    let dest = buffer(&host.device, 256, true);
+    let mut times = Vec::new();
+    for pass in 0..=PASSES {
+        if pass != 0 {
+            // Alternate a real range change with unchanged re-reads so
+            // the case exercises both bookkeeping outcomes.
+            write(0, (pass % 2) as u32 * 64);
+            descriptors.warp_reread_buffers();
+            assert_eq!(call!(list.0, 10, (This, This) -> i32, alloc.0, null()), S_OK);
+        }
+        let recording = list::host_list(list.0).unwrap();
+        if let Some(strides) = descriptors.strides_buffer() {
+            recording.keep(strides);
+        }
+        if threaded {
+            recording.defer_heap_pass(pass, heap);
+        } else {
+            crate::draw::State::run_heap_pass(heap, descriptors, Some(recording));
+        }
+        // SAFETY: the buffers outlive the fence; the source promotes to
+        // COPY_SOURCE and the readback destination stays in COPY_DEST.
+        unsafe { recording.list.CopyBufferRegion(&dest, 0, &source, 0, 256) };
+        assert_eq!(call!(list.0, 9, () -> i32), S_OK);
+        let started = Instant::now();
+        call!(queue.0, 33, (u32, *const This, u64, u32) -> (), 1, &list.0, pass + 1, 0);
+        let execute = started.elapsed();
+        assert_eq!(call!(queue.0, 14, (This, u64) -> i32, done.0, pass + 1), S_OK);
+        while fence::value(done.0) <= pass {
+            assert!(started.elapsed() < Duration::from_secs(10), "heap-pass submission did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        crate::submitter::drain();
+        if pass == 0 {
+            DISCOVERY.lock().unwrap().clear();
+            PREPARATIONS.lock().unwrap().clear();
+        } else {
+            times.push(execute);
+        }
+    }
+    let discoveries = std::mem::take(&mut *DISCOVERY.lock().unwrap());
+    assert_eq!(discoveries.len(), PASSES as usize);
+    assert!(discoveries.iter().all(|&(_, slots, spans)| slots == VIEWS as usize && spans == BUFFERS as usize),
+        "heap-pass fixture did not re-read every buffer view or find every span: {discoveries:?}");
+    let preparations = std::mem::take(&mut *PREPARATIONS.lock().unwrap());
+    assert_eq!(preparations.len(), PASSES as usize);
+    assert!(preparations.iter().all(|&(_, on_thread, _)| on_thread == threaded));
+    let p95 = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[samples.len() * 95 / 100]
+    };
+    eprintln!(
+        "WARP heap pass {}: {PASSES} passes, {VIEWS} slots, span discovery p95 {:?}, CPU prep p95 {:?}, Execute p95 {:?}",
+        if threaded { "threaded" } else { "inline" },
+        p95(discoveries.into_iter().map(|(elapsed, _, _)| elapsed).collect()),
+        p95(preparations.into_iter().map(|(_, _, elapsed)| elapsed).collect()),
+        p95(times),
+    );
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("WARP device survived heap passes");
+    assert_no_debug_errors(&host.device);
+}
+
 fn run(threaded: bool) {
     let runtime = init_runtime();
     host::init_warp(&runtime).expect("create larp-gpu host on WARP with enhanced barriers");
@@ -406,7 +514,7 @@ fn run(threaded: bool) {
     assert_ne!(crate::queues::for_kind(0), crate::queues::for_kind(2));
     let host = host::host().unwrap();
     let lanes = [Lane::new(&host.device), Lane::new(&host.device)];
-    let heap = make_heap();
+    let heap = make_heap(64);
     let descriptors = descriptor::heap(heap.0).host().expect("mirror shared title view heap");
     let capacity = descriptors.free_dynamic();
     let heap_key = heap.0 as usize;
@@ -456,4 +564,7 @@ fn run(threaded: bool) {
     // targets for a hardware frame or measures of WARP's GPU throughput.
     assert!(prep_p95 < Duration::from_millis(25), "CPU preparation regressed");
     assert!(p95 < Duration::from_millis(50), "Execute tail latency regressed");
+    drop(preparations);
+    PREPARATIONS.lock().unwrap().clear();
+    heap_pass_case(threaded);
 }

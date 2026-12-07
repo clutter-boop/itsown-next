@@ -1,22 +1,39 @@
-param([string]$Toolchain = 'stable-x86_64-pc-windows-msvc')
+param(
+    [string]$Toolchain = 'stable-x86_64-pc-windows-msvc',
+    [string]$Baseline
+)
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 # Stage a single test executable, so the pinned runtimes cannot change which
 # D3D12 DLLs the launcher or the independent shader tests see.
-$messages = cargo "+$Toolchain" test --release --locked -p larp-gpu --lib --no-run --message-format=json
-if ($LASTEXITCODE -ne 0) {
-    $messages | ForEach-Object { ($_ | ConvertFrom-Json).message.rendered } | Where-Object { $_ }
-    throw 'Could not build the larp-gpu test executable'
+function Build-Harness {
+    $messages = cargo "+$Toolchain" test --release --locked -p larp-gpu --lib --no-run --message-format=json
+    if ($LASTEXITCODE -ne 0) {
+        $messages | ForEach-Object { ($_ | ConvertFrom-Json).message.rendered } | Where-Object { $_ } | Out-Host
+        throw 'Could not build the larp-gpu test executable'
+    }
+    $exe = ($messages | ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'larp_gpu' -and $_.profile.test }).executable
+    if (!$exe) { throw 'Cargo did not report the larp-gpu test executable' }
+    return $exe
 }
-$exe = ($messages | ForEach-Object { $_ | ConvertFrom-Json } |
-    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'larp_gpu' -and $_.profile.test }).executable
-if (!$exe) { throw 'Cargo did not report the larp-gpu test executable' }
 
+$exe = Build-Harness
 $stage = Join-Path (Split-Path (Split-Path $exe)) 'warp-submit'
 New-Item -ItemType Directory -Force (Join-Path $stage 'WARP'), (Join-Path $stage 'D3D12') | Out-Null
 Copy-Item $exe (Join-Path $stage 'warp-submit.exe') -Force
+if ($Baseline) {
+    $env:CARGO_TARGET_DIR = Split-Path (Split-Path (Split-Path $exe))
+    Push-Location $Baseline
+    try {
+        Write-Host "WARP baseline $(git rev-parse HEAD)"
+        Copy-Item (Build-Harness) (Join-Path $stage 'warp-submit-baseline.exe') -Force
+    } finally {
+        Pop-Location
+    }
+}
 
 function Stage-Package($Id, $Version, $Subdir, $Files) {
     $archive = Join-Path $stage "$Id.$Version.zip"
@@ -34,9 +51,15 @@ function Stage-Package($Id, $Version, $Subdir, $Files) {
 
 Stage-Package 'microsoft.direct3d.warp' '1.0.23' 'WARP' @('d3d10warp.dll')
 Stage-Package 'microsoft.direct3d.d3d12' '1.621.0' 'D3D12' @('D3D12Core.dll', 'd3d12SDKLayers.dll')
-$repeats = 30
+$repeats = if ($Baseline) { 8 } else { 30 }
 for ($attempt = 1; $attempt -le $repeats; $attempt++) {
-    Write-Host "WARP submission stress run $attempt/$repeats (threaded and inline)"
-    & (Join-Path $stage 'warp-submit.exe') --ignored --exact warp_submit::submission_paths --nocapture
-    if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed on attempt $attempt" }
+    $variants = if (!$Baseline) { @('current') }
+        elseif ($attempt % 2 -eq 1) { @('baseline', 'current') }
+        else { @('current', 'baseline') }
+    foreach ($variant in $variants) {
+        $name = if ($variant -eq 'baseline') { 'warp-submit-baseline.exe' } else { 'warp-submit.exe' }
+        Write-Host "WARP submission stress $variant run $attempt/$repeats (threaded and inline)"
+        & (Join-Path $stage $name) --ignored --exact warp_submit::submission_paths --nocapture
+        if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed: $variant on attempt $attempt" }
+    }
 }
