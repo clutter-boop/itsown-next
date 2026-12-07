@@ -63,6 +63,10 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertEqual(rows["Pipeline memory"], line)
         self.assertIn("LARP_DXIL_COMPRESS: on", rows["Defaults"])
 
+    def test_shared_creation_list_shaders_default(self):
+        rows = summarize(["defaults: queued creation-list shader containers shared on (LARP_SHARE_CREATED_SHADERS=0)"])
+        self.assertIn("LARP_SHARE_CREATED_SHADERS: on", rows["Defaults"])
+
     def test_current_telemetry(self):
         rows = summarize([
             "defaults: the submission thread on (LARP_SUBMIT_THREAD=0 turns it off), "
