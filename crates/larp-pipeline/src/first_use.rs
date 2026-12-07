@@ -57,6 +57,15 @@ impl Slow {
         self.0.get(key).copied()
     }
 
+    pub fn decode_for_cache(text: &str, cache: &str) -> Option<Self> {
+        let (stored, entries) = text.split_once('\n')?;
+        (stored == cache && entries.len() <= Self::MAX_BYTES).then(|| Self::decode(entries))
+    }
+
+    pub fn encode_for_cache(&self, cache: &str) -> String {
+        format!("{cache}\n{}", self.encode())
+    }
+
     pub fn decode(text: &str) -> Self {
         let mut slow = Self::default();
         for (key, us) in text.lines().take(Self::LIMIT).filter_map(|line| line.split_once(' ')) {
@@ -214,6 +223,24 @@ mod tests {
         assert_eq!(decoded.0, slow.0);
         assert_eq!(decoded.keys().count(), Slow::LIMIT);
         assert!(!decoded.0.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn slow_history_discards_stale_timings_so_current_waits_can_replace_them() {
+        let mut slow = Slow::default();
+        for i in 0..Slow::LIMIT {
+            assert!(slow.record(&format!("{i:032x}"), 100_000));
+        }
+        let text = slow.encode_for_cache("old-driver");
+        let current = format!("{:032x}", Slow::LIMIT);
+        let mut matched = Slow::decode_for_cache(&text, "old-driver").unwrap();
+        assert_eq!(matched.len(), Slow::LIMIT);
+        assert!(!matched.record(&current, 16_000));
+        assert!(Slow::decode_for_cache(&slow.encode(), "new-driver").is_none());
+        assert!(Slow::decode_for_cache(&text, "new-driver").is_none());
+        let mut fresh = Slow::decode_for_cache(&text, "new-driver").unwrap_or_default();
+        assert!(fresh.record(&current, 16_000));
+        assert_eq!(fresh.len(), 1);
     }
 
     #[test]

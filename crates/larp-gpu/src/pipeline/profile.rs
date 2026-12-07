@@ -112,7 +112,7 @@ struct Session {
 
 struct Replay {
     path: PathBuf,
-    identity: String,
+    identity: &'static str,
     hot: Option<Hot>,
 }
 
@@ -166,6 +166,18 @@ fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: boo
     shaders.join(format!("first-use-{build}{capture}{diagnostics}.txt"))
 }
 
+/// The first-use trace and slow waits are only meaningful for the same
+/// translation and PSO environment. On diagnostics runs the counted
+/// sites switch also qualifies the per-shader key.
+pub(super) fn cache_identity() -> &'static str {
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
+        let counted_sites = larp_shader::emit::sites::counted();
+        format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host())
+    })
+}
+
 /// The first creation starts the feeder after the host's shader limits
 /// are known. A prior trace counts only if a full gate already filled
 /// this translation cache; a codegen upgrade must not move cold work
@@ -175,17 +187,12 @@ fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: boo
 pub(super) fn prepare() {
     let (Some(s), Some(shaders), Some(pipelines)) =
         (SESSION.get(), SHADERS.get(), super::blobs::dir()) else { return };
-    let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
-    // The fingerprint is shared by release and diagnostics. The latter
-    // uses separate translation entries for shaders with counted ray
-    // sites; qualify the warmup proof with the same switch that controls
-    // that per-shader key bit (`emit::differs_by_diagnostics`).
+    let identity = cache_identity();
     let counted_sites = larp_shader::emit::sites::counted();
-    let identity = format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host());
     let path = profile_path(shaders, &s.build, crate::pix::capturing(), counted_sites);
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
-            .and_then(|text| Profile::decode_for_cache(&text, &identity)).map(Hot::new)
+            .and_then(|text| Profile::decode_for_cache(&text, identity)).map(Hot::new)
     } else {
         None
     };
@@ -303,7 +310,7 @@ pub(super) fn save() {
             s.saved.store(true, Relaxed);
             return;
         }
-        (record.encode_for_cache(&cache.identity), record.before.len(), record.after.len())
+        (record.encode_for_cache(cache.identity), record.before.len(), record.after.len())
     };
     let temp = cache.path.with_extension("tmp");
     match std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &cache.path)) {
