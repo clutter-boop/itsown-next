@@ -4083,6 +4083,9 @@ struct Line {
     by_copy: ByCopy,
     /// Host lists in the flights.
     lists: usize,
+    /// Only the submission holding the submission lock can wait at the
+    /// list cap; the relay records its completed phases under this lock.
+    cap_wait: Option<crate::submitzones::CapWait>,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -4114,6 +4117,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     written: Vec::new(),
     by_copy: ByCopy::new(),
     lists: 0,
+    cap_wait: None,
     settling: false,
     poke: false,
     landed: Vec::new(),
@@ -5371,10 +5375,19 @@ fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -
     let was_working = working(false);
     let zone = crate::submitzones::within(part);
     let waiting = std::time::Instant::now();
+    let cap = matches!(part, crate::submitzones::Kind::RelayListCap) && tracing::enabled!(tracing::Level::INFO);
+    if cap {
+        line.cap_wait = Some(crate::submitzones::CapWait::new(waiting));
+    }
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    let cap = if cap {
+        line.cap_wait.take().and_then(|wait| wait.slow(std::time::Instant::now()))
+    } else {
+        None
+    };
     drop(noted);
     drop(line);
     drop(zone);
@@ -5384,6 +5397,18 @@ fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    if let Some([total, graphics, compute, fetch, landing, outside]) = cap {
+        tracing::info!(
+            "the relay at the in-flight list cap: {} ms; waiting on flight fences: graphics {} ms, compute {} ms; \
+             waiting on a fallback fetch fence {} ms; other landing work {} ms; outside those phases {} ms",
+            total.as_millis(),
+            graphics.as_millis(),
+            compute.as_millis(),
+            fetch.as_millis(),
+            landing.as_millis(),
+            outside.as_millis(),
+        );
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5421,9 +5446,15 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    let mut fence_wait = None;
     loop {
         let next = {
             let mut line = line();
+            if let Some((queue, began, ended)) = fence_wait.take()
+                && let Some(cap) = &mut line.cap_wait
+            {
+                cap.fence(queue, began, ended);
+            }
             loop {
                 if line.line.is_empty() {
                     let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
@@ -5470,7 +5501,11 @@ fn relay_worker() {
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let ended = std::time::Instant::now();
+                RELAY_STATS[2].fetch_add(ended.duration_since(waiting).as_micros() as u64, Ordering::Relaxed);
+                if waited.is_ok() {
+                    fence_wait = Some((queue, waiting, ended));
+                }
             }
         }
     }
@@ -7554,13 +7589,16 @@ impl Host {
     /// With [`inflight_fetch`] the pieces are first looked for where the
     /// flights' own compare lists put them ([`Host::relay_card_inflight`]);
     /// only a landing that cannot take them from there fetches, as here.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    /// Returns the time spent at that fetch's fence, if there was one.
+    fn relay_card_back(
+        &self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>,
+    ) -> Option<(std::time::Instant, std::time::Instant)> {
         let _zone = larp_tracy::zone!("relay: card copies back");
         if inflight_fetch() {
             let landed = self.relay_card_inflight(plans);
             inflight_tickets_landed(plans);
             if landed {
-                return;
+                return None;
             }
         }
         let differs = {
@@ -7611,11 +7649,11 @@ impl Host {
                 if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
                     crate::shadow::relay_fetched(last);
                 }
-                return;
+                return None;
             }
             // Nothing to fetch: every send so far is older than the next fetch.
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-            return;
+            return None;
         }
         if inflight_fetch() {
             INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
@@ -7640,7 +7678,7 @@ impl Host {
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
         let ran = unsafe {
-            (|| -> windows::core::Result<u64> {
+            (|| -> windows::core::Result<_> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in &pieces {
@@ -7672,15 +7710,17 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
+                let fetch_began = std::time::Instant::now();
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
                 WaitForSingleObject(event, INFINITE);
+                let fetch_ended = std::time::Instant::now();
                 drop(waiting);
-                Ok(after)
+                Ok((after, (fetch_began, fetch_ended)))
             })()
         };
-        let after = match ran {
-            Ok(after) => after,
+        let (after, fetch_wait) = match ran {
+            Ok(done) => done,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
         };
         // This fetch may bring bytes of flights in the air now: their own
@@ -7723,6 +7763,7 @@ impl Host {
         // (`fallback_fetched_mark`).
         let landed = plans.iter().map(|p| p.sent_as).max();
         crate::shadow::relay_fetched(fallback_fetched_mark(inflight_fetch(), after, landed));
+        Some(fetch_wait)
     }
 
     /// [`Host::relay_card_back`] with [`inflight_fetch`]: the pieces these
@@ -7888,6 +7929,7 @@ impl Host {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
+        let mut fetch_wait = None;
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -7917,7 +7959,7 @@ impl Host {
                     ));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                fetch_wait = self.relay_card_back(&plans, fetch);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -8022,6 +8064,9 @@ impl Host {
             // lander ([`lander`]), which this landing's notice wakes: not
             // here, where every settle waits for the landing to end.
             *poke = true;
+            if let Some(cap) = &mut line.cap_wait {
+                cap.landed(landing, std::time::Instant::now(), fetch_wait);
+            }
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();

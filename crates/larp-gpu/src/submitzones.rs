@@ -19,6 +19,7 @@ use std::time::Instant;
 use larp_tracy::Zone;
 
 mod timing;
+pub(crate) use timing::CapWait;
 use timing::{Reports, SlowCall, Timing};
 
 /// A place or stage that has a zone.

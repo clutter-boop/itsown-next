@@ -4,6 +4,46 @@ use std::time::{Duration, Instant};
 
 const SLOW: Duration = Duration::from_millis(100);
 
+/// Time the relay spent in each phase while the submission worker waited
+/// for room at the list cap. A phase can have begun before the waiter got
+/// there: count only the overlap, not the rest of that flight's time.
+pub(crate) struct CapWait {
+    began: Instant,
+    fences: [Duration; 2],
+    landing: Duration,
+    fetch: Duration,
+}
+
+impl CapWait {
+    pub(crate) fn new(began: Instant) -> Self {
+        Self { began, fences: [Duration::ZERO; 2], landing: Duration::ZERO, fetch: Duration::ZERO }
+    }
+
+    pub(crate) fn fence(&mut self, queue: usize, began: Instant, ended: Instant) {
+        self.fences[queue] += ended.saturating_duration_since(began.max(self.began));
+    }
+
+    pub(crate) fn landed(&mut self, began: Instant, ended: Instant, fetch: Option<(Instant, Instant)>) {
+        self.landing += ended.saturating_duration_since(began.max(self.began));
+        if let Some((began, ended)) = fetch {
+            self.fetch += ended.saturating_duration_since(began.max(self.began));
+        }
+    }
+
+    /// Total, the two host queue fence waits, the fallback fetch fence
+    /// wait, other landing work, and time outside the recorded phases.
+    pub(crate) fn slow(self, ended: Instant) -> Option<[Duration; 6]> {
+        let total = ended.duration_since(self.began);
+        if total < SLOW {
+            return None;
+        }
+        let [graphics, compute] = self.fences;
+        let other_landing = self.landing.saturating_sub(self.fetch);
+        let outside = total.saturating_sub(graphics + compute + self.landing);
+        Some([total, graphics, compute, self.fetch, other_landing, outside])
+    }
+}
+
 /// A thread charges only the innermost entry. When it ends, the entry
 /// below it resumes from that moment, not from when it was first entered.
 /// Keep the original outer bucket and start apart from the stack: a
@@ -141,6 +181,22 @@ impl Drop for Line<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_cap_wait_counts_only_its_overlap_with_the_relay() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cap = CapWait::new(at(25));
+        cap.fence(0, at(0), at(65));
+        cap.fence(1, at(70), at(100));
+        cap.landed(at(105), at(165), Some((at(115), at(155))));
+        assert_eq!(cap.slow(at(170)).unwrap().map(|d| d.as_millis()), [145, 40, 30, 40, 20, 15]);
+
+        let mut cap = CapWait::new(at(25));
+        cap.landed(at(5), at(110), Some((at(15), at(55))));
+        assert_eq!(cap.slow(at(125)).unwrap().map(|d| d.as_millis()), [100, 0, 0, 30, 55, 15]);
+        assert!(CapWait::new(at(25)).slow(at(124)).is_none());
+    }
 
     #[test]
     fn outer_call_keeps_its_name_and_only_the_active_bucket_gets_time() {
