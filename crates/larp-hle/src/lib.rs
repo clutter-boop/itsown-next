@@ -45,7 +45,8 @@ pub use larp_gpu::descriptor::view_slot_freed;
 pub fn report_defaults() {
     let state = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
-        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), the heap pass on it {} \
+        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), \
+         the non-blocking cleanup sweep {} (LARP_NONBLOCKING_SWEEP=0), the heap pass on it {} \
          (LARP_HEAP_PASS_SUBMIT=0), unchanged heap picks skipped {} (LARP_SKIP_UNCHANGED_HEAP_PICKS=0), \
          a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
@@ -65,6 +66,7 @@ pub fn report_defaults() {
          (LARP_DEDUP_GLOBAL_BARRIERS=0), redundant ray-tracing post-build UAV barriers skipped {} \
          (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
         state(larp_gpu::submission_thread()),
+        state(larp_gpu::nonblocking_sweep()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::skip_unchanged_heap_picks()),
         state(larp_gpu::upload_heap()),
