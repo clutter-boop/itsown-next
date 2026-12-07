@@ -178,6 +178,10 @@ pub fn dedup_global_barriers() -> bool {
 pub fn rt_skip_idle_barrier() -> bool {
     rt::skip_idle_barrier()
 }
+/// Whether indirect mesh dispatch arguments are bounded, for the startup defaults line.
+pub fn mesh_indirect_clamp() -> bool {
+    indirect::mesh_clamp_on()
+}
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
 pub fn reflex_sleep() -> bool {

@@ -6558,7 +6558,8 @@ impl State {
             ));
             return false;
         }
-        if kind == MESH && max == 0 {
+        let mesh_clamp = kind == MESH && crate::indirect::mesh_clamp_on();
+        if mesh_clamp && max == 0 {
             return true;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
@@ -6599,7 +6600,6 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let mesh_clamp = kind == MESH;
         let use_scratch = mesh_clamp || parts.is_some();
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -6719,6 +6719,9 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if use_scratch { None } else { Some((arguments, len)) }));
+        if kind == MESH {
+            crate::indirect::note_mesh_execution();
+        }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

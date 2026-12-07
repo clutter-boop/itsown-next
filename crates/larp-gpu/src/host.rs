@@ -12506,6 +12506,7 @@ impl Meter {
         copy_line(frames);
         crate::barriers::dedup_line(frames);
         crate::rt::idle_barrier_line(frames);
+        crate::indirect::mesh_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {

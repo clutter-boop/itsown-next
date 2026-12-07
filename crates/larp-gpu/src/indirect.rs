@@ -30,6 +30,8 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -400,6 +402,28 @@ pub(crate) const PART_BYTES: u64 = 12;
 
 pub(crate) const MESH: u32 = 10;
 
+pub(crate) fn mesh_clamp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_INDIRECT_CLAMP").is_none_or(|v| v != "0"))
+}
+
+static MESH_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+static MESH_CLAMPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_mesh_execution() {
+    MESH_EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn mesh_line(frames: f64) {
+    let executions = MESH_EXECUTIONS.swap(0, Ordering::Relaxed);
+    let clamps = MESH_CLAMPS.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "indirect mesh: {executions} successful ExecuteIndirect calls ({:.1}/frame), {clamps} clamps recorded ({:.1}/frame)",
+        executions as f64 / frames,
+        clamps as f64 / frames,
+    );
+}
+
 /// A mesh dispatch is one-dimensional on the host, so the per-dimension
 /// limit is tighter than the 2^22 total group limit.
 pub(crate) fn mesh_groups(x: u32) -> u32 {
@@ -663,9 +687,12 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        if spec.0 == MESH {
+            MESH_CLAMPS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     recorded
 }
@@ -678,7 +705,7 @@ fn clamp_into_at(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_at(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    list: &HostList,
     (dst, dst_at): (&ID3D12Resource, u64),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -730,7 +757,10 @@ fn record_clamp_at(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    if kind == MESH {
+        crate::cardzones::own(list, "layer: mesh indirect bounds clamp");
+    }
+    record_passes(c, &list.list, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
 

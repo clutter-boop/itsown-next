@@ -2282,18 +2282,17 @@ extern "system" fn execute_indirect(
         return;
     };
     let mesh = matches!(args, [[kind, ..]] if *kind == crate::indirect::MESH);
-    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, size)| {
-        if mesh && !mesh_records_fit(size, offset, u64::from(stride) * u64::from(max)) {
-            return None;
+    let mesh_clamp = mesh && crate::indirect::mesh_clamp_on();
+    let address_of = |buffer, offset, bytes| {
+        let (p, size) = crate::resource::buffer_bytes(buffer)?;
+        if mesh {
+            mesh_indirect_address(p as u64, size, offset, bytes, mesh_clamp)
+        } else {
+            (p as u64).checked_add(offset)
         }
-        (p as u64).checked_add(offset)
-    });
-    let counter = crate::resource::buffer_bytes(count).and_then(|(p, size)| {
-        if mesh && !mesh_records_fit(size, count_offset, 4) {
-            return None;
-        }
-        (p as u64).checked_add(count_offset)
-    });
+    };
+    let address = address_of(arguments, offset, u64::from(stride) * u64::from(max));
+    let counter = address_of(count, count_offset, 4);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2338,6 +2337,16 @@ fn mesh_records_fit(size: u64, offset: u64, bytes: u64) -> bool {
     offset.is_multiple_of(4) && offset.checked_add(bytes).is_some_and(|end| end <= size)
 }
 
+fn mesh_indirect_address(base: u64, size: u64, offset: u64, bytes: u64, clamp: bool) -> Option<u64> {
+    if !clamp {
+        return Some(base + offset);
+    }
+    if !mesh_records_fit(size, offset, bytes) {
+        return None;
+    }
+    base.checked_add(offset)
+}
+
 #[cfg(test)]
 #[test]
 fn mesh_indirect_ranges_stay_in_the_title_buffer() {
@@ -2345,6 +2354,17 @@ fn mesh_indirect_ranges_stay_in_the_title_buffer() {
     assert!(!mesh_records_fit(32, 12, 24));
     assert!(!mesh_records_fit(32, 30, 4));
     assert!(!mesh_records_fit(u64::MAX, u64::MAX - 3, 12));
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_indirect_address_restores_legacy_addressing_only_with_clamp_off() {
+    assert_eq!(mesh_indirect_address(128, 32, 8, 24, true), Some(136));
+    assert_eq!(mesh_indirect_address(128, 32, 8, 24, false), Some(136));
+    for (offset, bytes) in [(12, 24), (30, 4)] {
+        assert_eq!(mesh_indirect_address(128, 32, offset, bytes, true), None);
+        assert_eq!(mesh_indirect_address(128, 32, offset, bytes, false), Some(128 + offset));
+    }
 }
 
 /// Indirect executions dropped since the last call.
