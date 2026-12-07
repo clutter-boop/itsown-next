@@ -28,7 +28,10 @@ PRESENTS = re.compile(
     rf"median {NUMBER}, 95th percentile {NUMBER}, 99th {NUMBER}, longest {NUMBER};"
 )
 FRAME_REPORT = re.compile(rf"^{NUMBER} fps, {NUMBER} ms/frame \({NUMBER} ms preparing: copies ")
-DEVICE_ERROR = re.compile(r"\b(?:DXGI_ERROR_DEVICE_(?:HUNG|REMOVED)|0x887A000[56])\b", re.IGNORECASE)
+DEVICE_ERROR = re.compile(
+    r"^device removal:|\b(?:DXGI_ERROR_DEVICE_(?:HUNG|REMOVED|RESET)|0x887A000[567])\b",
+    re.IGNORECASE,
+)
 COMMIT = re.compile(r"(\d+) MB committed of a limit of (\d+) MB")
 CARD_MEMORY = re.compile(
     r"(?:the card, for this process: |the card's own memory in use )(\d+)"

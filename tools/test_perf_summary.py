@@ -198,11 +198,24 @@ class PerfCheckTests(unittest.TestCase):
 
     def test_candidate_device_error_fails_even_with_no_metric_regression(self):
         baseline = self.log()
-        for marker in ("DXGI_ERROR_DEVICE_HUNG", "DXGI_ERROR_DEVICE_REMOVED", "0x887a0006", "0x887A0005"):
+        for marker in (
+            "DXGI_ERROR_DEVICE_HUNG", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_RESET",
+            "0x887a0006", "0x887A0005", "0x887a0007",
+        ):
             with self.subTest(marker=marker):
                 result = self.run_check(baseline, baseline + f"ERROR: {marker}\n")
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(marker.upper(), result.stderr)
+
+    def test_removal_context_report_fails_without_dxgi_code(self):
+        baseline = self.log()
+        result = self.run_check(
+            baseline,
+            baseline + "\x1b[31m2026-12-06T17:02:13.000000Z ERROR larp_gpu::host:\x1b[0m "
+            "device removal: the submitting thread was idle; the last 0 things done, newest last:\n",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("candidate GPU errors: DEVICE REMOVAL:", result.stderr)
 
     def test_check_does_not_treat_missing_telemetry_as_a_pass(self):
         result = self.run_check(self.log(), "empty capture")
