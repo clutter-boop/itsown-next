@@ -4,10 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 
 const HEADER: &str = "VICPSOUSE1";
 pub const BEFORE_LIMIT: usize = 512;
 pub const AFTER_LIMIT: usize = 2048;
+
+/// Keep PIX and counted-ray runs from overwriting another variant's
+/// warmup data, even though their identities would reject it on load.
+pub fn variant_path(dir: &Path, stem: &str, capturing: bool, counted_sites: bool) -> PathBuf {
+    let capture = if capturing { "-pix" } else { "" };
+    let diagnostics = if counted_sites { "-diagnostics" } else { "" };
+    dir.join(format!("{stem}{capture}{diagnostics}.txt"))
+}
 
 /// Bound the number of extra live graphics PSOs, independently of the
 /// creation history. Only exact keys with measured in-play waits qualify;
@@ -205,6 +214,18 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_history_paths_and_temporary_files_are_separate_per_variant() {
+        let dir = Path::new("pipelines");
+        let paths = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(pix, counted)| variant_path(dir, "slow-graphics", pix, counted));
+        assert_eq!(paths, [
+            "slow-graphics.txt", "slow-graphics-pix.txt",
+            "slow-graphics-diagnostics.txt", "slow-graphics-pix-diagnostics.txt",
+        ].map(|name| dir.join(name)));
+        assert_eq!(paths.map(|path| path.with_extension("tmp")).into_iter().collect::<HashSet<_>>().len(), 4);
+    }
 
     #[test]
     fn slow_history_keeps_the_worst_exact_keys_within_its_budget() {

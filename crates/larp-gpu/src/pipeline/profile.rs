@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::first_use::{AFTER_LIMIT, BEFORE_LIMIT, Key, Profile};
+use larp_pipeline::first_use::{AFTER_LIMIT, BEFORE_LIMIT, Key, Profile, variant_path};
 
 const AFTER_FRAMES: u64 = 600;
 /// Loading and the menu draw tens of times per frame; the first measured
@@ -161,9 +161,7 @@ pub(super) fn collecting() -> bool {
 /// Likewise, a profile for counted ray sites must not replace the one
 /// for release translations, even though most shaders share entries.
 fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: bool) -> PathBuf {
-    let capture = if capturing { "-pix" } else { "" };
-    let diagnostics = if counted_sites { "-diagnostics" } else { "" };
-    shaders.join(format!("first-use-{build}{capture}{diagnostics}.txt"))
+    variant_path(shaders, &format!("first-use-{build}"), capturing, counted_sites)
 }
 
 /// The first-use trace and slow waits are only meaningful for the same

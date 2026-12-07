@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::first_use::Slow;
+use larp_pipeline::first_use::{Slow, variant_path};
 
 struct History {
     path: PathBuf,
@@ -34,8 +34,7 @@ pub(super) fn load() {
         return;
     }
     let Some(dir) = super::blobs::dir() else { return };
-    let name = if crate::pix::capturing() { "slow-graphics-pix.txt" } else { "slow-graphics.txt" };
-    let path = dir.join(name);
+    let path = variant_path(&dir, "slow-graphics", crate::pix::capturing(), larp_shader::emit::sites::counted());
     // A full list's lowest wait is the cutoff for new observations.
     // Old driver timings must not exclude current hitches, even when
     // hot replay is disabled and the full gate uses this history alone.
