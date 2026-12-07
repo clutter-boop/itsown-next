@@ -4,6 +4,29 @@ use std::time::{Duration, Instant};
 
 const SLOW: Duration = Duration::from_millis(100);
 
+#[derive(Clone, Copy)]
+pub(crate) struct CapFlight {
+    pub(crate) number: u64,
+    pub(crate) queue: usize,
+    pub(crate) fence: u64,
+    pub(crate) sent: Instant,
+}
+
+pub(crate) struct CapTimeline {
+    pub(crate) flight: CapFlight,
+    pub(crate) completed_at_start: u64,
+    pub(crate) observed: Option<Instant>,
+    pub(crate) landed: Option<Instant>,
+}
+
+pub(crate) struct CapReport {
+    pub(crate) began: Instant,
+    pub(crate) ended: Instant,
+    pub(crate) phases: [Duration; 6],
+    pub(crate) oldest: Option<CapTimeline>,
+    pub(crate) worker_depth: Option<usize>,
+}
+
 /// Time the relay spent in each phase while the submission worker waited
 /// for room at the list cap. A phase can have begun before the waiter got
 /// there: count only the overlap, not the rest of that flight's time.
@@ -12,27 +35,55 @@ pub(crate) struct CapWait {
     fences: [Duration; 2],
     landing: Duration,
     fetch: Duration,
+    oldest: Option<CapTimeline>,
+    worker_depth: Option<usize>,
 }
 
 impl CapWait {
     pub(crate) fn new(began: Instant) -> Self {
-        Self { began, fences: [Duration::ZERO; 2], landing: Duration::ZERO, fetch: Duration::ZERO }
+        Self {
+            began, fences: [Duration::ZERO; 2], landing: Duration::ZERO, fetch: Duration::ZERO,
+            oldest: None, worker_depth: None,
+        }
+    }
+
+    pub(crate) fn watch(
+        &mut self, oldest: Option<(CapFlight, u64, Option<Instant>)>, worker_depth: Option<usize>,
+    ) {
+        self.oldest = oldest.map(|(flight, completed_at_start, observed)| CapTimeline {
+            flight,
+            completed_at_start,
+            observed,
+            landed: None,
+        });
+        self.worker_depth = worker_depth;
+    }
+
+    pub(crate) fn observed(&mut self, number: u64, at: Instant) {
+        if let Some(oldest) = &mut self.oldest
+            && oldest.flight.number == number
+        {
+            oldest.observed.get_or_insert(at);
+        }
     }
 
     pub(crate) fn fence(&mut self, queue: usize, began: Instant, ended: Instant) {
         self.fences[queue] += ended.saturating_duration_since(began.max(self.began));
     }
 
-    pub(crate) fn landed(&mut self, began: Instant, ended: Instant, fetch: Option<(Instant, Instant)>) {
+    pub(crate) fn landed(&mut self, number: Option<u64>, began: Instant, ended: Instant, fetch: Option<(Instant, Instant)>) {
         self.landing += ended.saturating_duration_since(began.max(self.began));
         if let Some((began, ended)) = fetch {
             self.fetch += ended.saturating_duration_since(began.max(self.began));
         }
+        if let Some(oldest) = &mut self.oldest
+            && number == Some(oldest.flight.number)
+        {
+            oldest.landed = Some(ended);
+        }
     }
 
-    /// Total, the two host queue fence waits, the fallback fetch fence
-    /// wait, other landing work, and time outside the recorded phases.
-    pub(crate) fn slow(self, ended: Instant) -> Option<[Duration; 6]> {
+    pub(crate) fn slow(self, ended: Instant) -> Option<CapReport> {
         let total = ended.duration_since(self.began);
         if total < SLOW {
             return None;
@@ -40,7 +91,14 @@ impl CapWait {
         let [graphics, compute] = self.fences;
         let other_landing = self.landing.saturating_sub(self.fetch);
         let outside = total.saturating_sub(graphics + compute + self.landing);
-        Some([total, graphics, compute, self.fetch, other_landing, outside])
+        // Total, host queue fence waits, fallback fetch, other landing, outside.
+        Some(CapReport {
+            began: self.began,
+            ended,
+            phases: [total, graphics, compute, self.fetch, other_landing, outside],
+            oldest: self.oldest,
+            worker_depth: self.worker_depth,
+        })
     }
 }
 
@@ -189,13 +247,42 @@ mod tests {
         let mut cap = CapWait::new(at(25));
         cap.fence(0, at(0), at(65));
         cap.fence(1, at(70), at(100));
-        cap.landed(at(105), at(165), Some((at(115), at(155))));
-        assert_eq!(cap.slow(at(170)).unwrap().map(|d| d.as_millis()), [145, 40, 30, 40, 20, 15]);
+        cap.landed(None, at(105), at(165), Some((at(115), at(155))));
+        assert_eq!(cap.slow(at(170)).unwrap().phases.map(|d| d.as_millis()), [145, 40, 30, 40, 20, 15]);
 
         let mut cap = CapWait::new(at(25));
-        cap.landed(at(5), at(110), Some((at(15), at(55))));
-        assert_eq!(cap.slow(at(125)).unwrap().map(|d| d.as_millis()), [100, 0, 0, 30, 55, 15]);
+        cap.landed(None, at(5), at(110), Some((at(15), at(55))));
+        assert_eq!(cap.slow(at(125)).unwrap().phases.map(|d| d.as_millis()), [100, 0, 0, 30, 55, 15]);
         assert!(CapWait::new(at(25)).slow(at(124)).is_none());
+    }
+
+    #[test]
+    fn cap_timeline_keeps_the_oldest_flight_and_its_first_observation() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let flight = CapFlight { number: 10, queue: 0, fence: 42, sent: at(5) };
+        let mut cap = CapWait::new(at(10));
+        cap.watch(Some((flight, 41, None)), Some(3));
+        cap.observed(11, at(30));
+        cap.observed(10, at(75));
+        cap.observed(10, at(80));
+        cap.landed(Some(10), at(75), at(90), None);
+        cap.landed(Some(11), at(95), at(105), None);
+        let report = cap.slow(at(110)).unwrap();
+        assert_eq!(report.worker_depth, Some(3));
+        let oldest = report.oldest.unwrap();
+        assert_eq!(oldest.flight.sent, at(5));
+        assert_eq!(oldest.completed_at_start, 41);
+        assert_eq!(oldest.observed, Some(at(75)));
+        assert_eq!(oldest.landed, Some(at(90)));
+
+        let mut cap = CapWait::new(at(10));
+        cap.watch(Some((flight, 42, Some(at(8)))), None);
+        assert_eq!(cap.slow(at(110)).unwrap().oldest.unwrap().observed, Some(at(8)));
+        let mut cap = CapWait::new(at(10));
+        cap.watch(Some((flight, 42, Some(at(10)))), None);
+        cap.observed(10, at(15));
+        assert_eq!(cap.slow(at(110)).unwrap().oldest.unwrap().observed, Some(at(10)));
     }
 
     #[test]

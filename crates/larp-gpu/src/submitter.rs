@@ -88,6 +88,11 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Jobs waiting behind the running one, without delaying a cap wait to sample them.
+pub(crate) fn queued_jobs() -> Option<usize> {
+    LINE.try_lock().ok().map(|line| line.jobs.len())
+}
+
 #[cfg(test)]
 pub(crate) fn warp_status() -> String {
     match LINE.try_lock() {

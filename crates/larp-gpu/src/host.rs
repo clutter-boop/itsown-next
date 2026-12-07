@@ -3789,6 +3789,7 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    sent_when: std::time::Instant,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -3812,6 +3813,15 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    sent_when: std::time::Instant,
+}
+
+impl Flight {
+    fn cap_stamp(&self) -> crate::submitzones::CapFlight {
+        crate::submitzones::CapFlight {
+            number: self.number, queue: self.queue, fence: self.fence, sent: self.sent_when,
+        }
+    }
 }
 
 /// What a submission's own work beside the title's commands did, for the
@@ -4126,6 +4136,11 @@ struct Line {
     /// Only the submission holding the submission lock can wait at the
     /// list cap; the relay records its completed phases under this lock.
     cap_wait: Option<crate::submitzones::CapWait>,
+    /// The oldest flight can be in the relay's hands, not in the line.
+    cap_landing: Option<(crate::submitzones::CapFlight, std::time::Instant)>,
+    /// A slow wait, to be logged at the next flight's send. The submission
+    /// lock serializes these waits with sends, including present flights.
+    cap_report: Option<crate::submitzones::CapReport>,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -4158,6 +4173,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     by_copy: ByCopy::new(),
     lists: 0,
     cap_wait: None,
+    cap_landing: None,
+    cap_report: None,
     settling: false,
     poke: false,
     landed: Vec::new(),
@@ -5489,17 +5506,29 @@ fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -
     let waiting = std::time::Instant::now();
     let cap = matches!(part, crate::submitzones::Kind::RelayListCap) && tracing::enabled!(tracing::Level::INFO);
     if cap {
-        line.cap_wait = Some(crate::submitzones::CapWait::new(waiting));
+        let oldest = line.cap_landing.map(|(flight, at)| (flight, Some(at))).or_else(|| {
+            line.line.iter().find_map(|item| match item {
+                Late::Run(flight) => Some((flight.cap_stamp(), None)),
+                _ => None,
+            })
+        });
+        let oldest = oldest.and_then(|(flight, observed)| {
+            // SAFETY: a plain query of the oldest flight's host fence.
+            let completed = unsafe { host()?.fences[flight.queue].GetCompletedValue() };
+            let observed = observed.or_else(|| (completed >= flight.fence).then(std::time::Instant::now));
+            Some((flight, completed, observed))
+        });
+        let mut wait = crate::submitzones::CapWait::new(waiting);
+        wait.watch(oldest, crate::submitter::queued_jobs());
+        line.cap_wait = Some(wait);
     }
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
-    let cap = if cap {
-        line.cap_wait.take().and_then(|wait| wait.slow(std::time::Instant::now()))
-    } else {
-        None
-    };
+    if cap {
+        line.cap_report = line.cap_wait.take().and_then(|wait| wait.slow(std::time::Instant::now()));
+    }
     drop(noted);
     drop(line);
     drop(zone);
@@ -5509,18 +5538,6 @@ fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
-    if let Some([total, graphics, compute, fetch, landing, outside]) = cap {
-        tracing::info!(
-            "the relay at the in-flight list cap: {} ms; waiting on flight fences: graphics {} ms, compute {} ms; \
-             waiting on a fallback fetch fence {} ms; other landing work {} ms; outside those phases {} ms",
-            total.as_millis(),
-            graphics.as_millis(),
-            compute.as_millis(),
-            fetch.as_millis(),
-            landing.as_millis(),
-            outside.as_millis(),
-        );
-    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5588,6 +5605,16 @@ fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
+                let observed = std::time::Instant::now();
+                line.cap_landing = line.line[..n].iter().find_map(|item| match item {
+                    Late::Run(flight) => Some((flight.cap_stamp(), observed)),
+                    _ => None,
+                });
+                if let Some((flight, _)) = line.cap_landing
+                    && let Some(cap) = &mut line.cap_wait
+                {
+                    cap.observed(flight.number, observed);
+                }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -5597,11 +5624,11 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                break Ok(items);
+                break Ok((items, observed));
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok((items, observed)) => host.relay_land(items, &mut fetch, observed),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -8039,9 +8066,8 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, landing: std::time::Instant) {
         let _zone = larp_tracy::zone!("relay: land flights");
-        let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         let mut fetch_wait = None;
         {
@@ -8178,8 +8204,9 @@ impl Host {
             // lander ([`lander`]), which this landing's notice wakes: not
             // here, where every settle waits for the landing to end.
             *poke = true;
+            let oldest = line.cap_landing.take();
             if let Some(cap) = &mut line.cap_wait {
-                cap.landed(landing, std::time::Instant::now(), fetch_wait);
+                cap.landed(oldest.map(|(flight, _)| flight.number), landing, std::time::Instant::now(), fetch_wait);
             }
         }
         LINE_MOVED.notify_all();
@@ -8378,13 +8405,17 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        before: impl FnOnce(),
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            before();
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+        } else {
+            before();
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -8413,19 +8444,23 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
-    ) -> windows::core::Result<(Vec<u64>, u64)> {
+    ) -> windows::core::Result<(Vec<u64>, u64, std::time::Instant)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
+        let mut sent_when = None;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            sent_when.get_or_insert_with(crate::submitzones::flight_send_time);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
-        Ok((marks, last))
+        let last = self.send_lists(submitted, queue, &lists[start..], || {
+            sent_when.get_or_insert_with(crate::submitzones::flight_send_time);
+        })?;
+        Ok((marks, last, sent_when.expect("a flight sends lists or a signal")))
     }
 
     /// The flights of host queue `of` the card may still be running whose
@@ -8710,7 +8745,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
-        let most = {
+        let (most, cap_report) = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
             join_ranges(
@@ -8747,12 +8782,16 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                sent_when: sent.sent_when,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            (*flying >= LATE_MOST, line.cap_report.take())
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        if let Some(report) = cap_report {
+            crate::submitzones::report_cap_wait(report, sent.sent_when);
+        }
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
@@ -8793,7 +8832,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
-        {
+        let cap_report = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
             join_ranges(
@@ -8830,13 +8869,18 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                sent_when: sent.sent_when,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-        }
+            line.cap_report.take()
+        };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
+        if let Some(report) = cap_report {
+            crate::submitzones::report_cap_wait(report, sent.sent_when);
+        }
         number
     }
 
@@ -9290,7 +9334,7 @@ impl Host {
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
+            let (marks, fence, sent_when) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
@@ -9334,6 +9378,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                sent_when,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -9361,7 +9406,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, || {}).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
