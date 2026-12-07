@@ -59,7 +59,12 @@ for ($attempt = 1; $attempt -le $repeats; $attempt++) {
     foreach ($variant in $variants) {
         $name = if ($variant -eq 'baseline') { 'warp-submit-baseline.exe' } else { 'warp-submit.exe' }
         Write-Host "WARP submission stress $variant run $attempt/$repeats (threaded and inline)"
-        & (Join-Path $stage $name) --ignored --exact warp_submit::submission_paths --nocapture
+        & (Join-Path $stage $name) --ignored --exact warp_submit::submission_paths --nocapture 2>&1 |
+            Tee-Object -Variable testOutput | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed: $variant on attempt $attempt" }
+        if (($testOutput -match '^running 0 tests?$') -or
+            -not ($testOutput -match '^test result: ok\. [1-9][0-9]* passed;')) {
+            throw "larp-gpu WARP submission filter ran no tests: $variant on attempt $attempt"
+        }
     }
 }
