@@ -3409,8 +3409,37 @@ fn give_sizes(
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    // Without the post-build buffer, no GPU work follows the build's UAV barrier.
+    if omit_post_build_barrier(post.is_some(), skip_idle_barrier()) {
+        IDLE_BARRIERS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
+static IDLE_BARRIERS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn omit_post_build_barrier(has_post_build_buffer: bool, skip_idle: bool) -> bool {
+    !has_post_build_buffer && skip_idle
+}
+
+#[test]
+fn post_build_barrier_is_only_omitted_without_a_buffer() {
+    assert!(omit_post_build_barrier(false, true));
+    for (has_buffer, skip_idle) in [(true, true), (false, false), (true, false)] {
+        assert!(!omit_post_build_barrier(has_buffer, skip_idle));
+    }
+}
+
+pub(crate) fn skip_idle_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_SKIP_IDLE_BARRIER").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn idle_barrier_line(frames: f64) {
+    let skipped = IDLE_BARRIERS_SKIPPED.swap(0, Ordering::Relaxed);
+    tracing::info!("host ray tracing: redundant post-build UAV barriers skipped: {skipped} ({:.1}/frame)", skipped as f64 / frames);
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
