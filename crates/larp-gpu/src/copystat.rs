@@ -763,7 +763,7 @@ fn log_memory() {
         mb(made[5]),
     );
     tracing::debug!(
-        "memory, placed textures: {} of them were asked for again with other filler words in their description (one resource and host copy each since the filler left the key)",
+        "memory, placed textures: {} distinct placed textures seen with different filler words (counted once per normalized key)",
         crate::resource::placed_filler_twins()
     );
     // What the line above leaves open: what is alive of the buffers "made
