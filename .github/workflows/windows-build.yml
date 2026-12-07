@@ -68,3 +68,9 @@ jobs:
 
       - name: WARP shader performance tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_perf -- --nocapture
+
+      - name: Shader corpus replay self-test
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay_self_test --nocapture
+
+      - name: WARP shader corpus replay self-test
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay_self_test --nocapture
