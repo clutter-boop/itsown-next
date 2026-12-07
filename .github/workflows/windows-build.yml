@@ -10,6 +10,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      warp_baseline:
+        description: Branch to compare in eight paired WARP submission runs
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -102,3 +107,26 @@ jobs:
       - name: Replay private shader corpus on WARP
         if: ${{ !cancelled() && env.LARP_SHADER_CORPUS_DIR != '' }}
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
+
+      - name: Check out the WARP comparison baseline
+        if: inputs.warp_baseline != ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          BASELINE: ${{ inputs.warp_baseline }}
+        run: |
+          git check-ref-format "refs/heads/$BASELINE"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --depth 1 origin "refs/heads/$BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/warp-baseline" FETCH_HEAD
+
+      - name: WARP layer submission stress (threaded and inline)
+        timeout-minutes: 20
+        env:
+          BASELINE: ${{ inputs.warp_baseline }}
+        run: |
+          if ($env:BASELINE) {
+              ./tools/warp-submit.ps1 -Baseline (Join-Path $env:RUNNER_TEMP 'warp-baseline')
+          } else {
+              ./tools/warp-submit.ps1
+          }

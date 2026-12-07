@@ -3799,7 +3799,10 @@ impl State {
         let spans = picks.flatten();
         drop(owned_picks);
         drop(kept);
-        let discovery_us = started.elapsed().as_micros() as u64;
+        let discovery = started.elapsed();
+        #[cfg(test)]
+        crate::warp_submit::note_discovery(discovery, slots.len(), spans.len());
+        let discovery_us = discovery.as_micros() as u64;
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -6139,7 +6142,7 @@ impl State {
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
-    fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+    pub(crate) fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
             self.singles = (heap_key, Vec::new());
         }
