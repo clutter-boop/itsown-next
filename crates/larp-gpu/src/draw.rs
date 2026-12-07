@@ -4895,6 +4895,11 @@ impl State {
         if self.masked_out() {
             return;
         }
+        let groups = crate::indirect::mesh_groups(x);
+        if groups != x {
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+            once!(?pipeline, x, groups, "mesh dispatch: group count exceeds the host limit (said once)");
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -4903,7 +4908,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
+                    list.note_program(|| self.program_text(&format!("mesh {x}")));
                     #[cfg(feature = "diagnostics")]
                     self.draw_bytes(list, None);
                     #[cfg(feature = "diagnostics")]
@@ -4911,7 +4916,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { l6.DispatchMesh(groups, 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6477,7 +6482,7 @@ impl State {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
+        use crate::indirect::MESH;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -6521,6 +6526,9 @@ impl State {
             ));
             return false;
         }
+        if kind == MESH && max == 0 {
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -6559,6 +6567,8 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let mesh_clamp = kind == MESH;
+        let use_scratch = mesh_clamp || parts.is_some();
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6570,14 +6580,14 @@ impl State {
             // it is executed (its barrier to execute-indirect after the
             // write, passed through, or its wait for the writer's value: a
             // barrier at the start of the host list after it, `crate::list`
-            // `cut`), and the title bounds nothing itself;
-            // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
+            // `cut`). Mesh records and dispatches executed in parts are
+            // clamped in scratch, after those same producer waits.
+            let bounded = if mesh_clamp {
+                if counter.as_ref().is_some_and(|(s, at)| !s.offset(*at).is_multiple_of(4)) {
+                    return false;
+                }
+                crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max)
+            } else if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
                 Some((args.buffer.clone(), offset))
@@ -6598,7 +6608,7 @@ impl State {
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            if use_scratch || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -6621,7 +6631,13 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| {
+            if mesh_clamp {
+                self.program_text(&format!("indirect mesh max {max} at {arguments:#x}"))
+            } else {
+                self.program_text("indirect")
+            }
+        });
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -6630,8 +6646,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if use_scratch {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
@@ -6670,7 +6686,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(if use_scratch { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
