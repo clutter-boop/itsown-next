@@ -43,13 +43,18 @@ pub enum ChildResult {
 }
 
 pub fn run_child(case: &str, limit: Duration) -> ChildResult {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    run_child_with(case, limit, |_| {})
+}
+
+pub fn run_child_with(case: &str, limit: Duration, configure: impl FnOnce(&mut Command)) -> ChildResult {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", case, "--nocapture"])
         .env(CHILD, case)
         .env("LARP_WARP", "1")
-        .env("LARP_D3D12_DEBUG", "1")
-        .spawn()
-        .expect("spawn isolated WARP test");
+        .env("LARP_D3D12_DEBUG", "1");
+    configure(&mut command);
+    let mut child = command.spawn().expect("spawn isolated WARP test");
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().expect("poll isolated WARP test") {
