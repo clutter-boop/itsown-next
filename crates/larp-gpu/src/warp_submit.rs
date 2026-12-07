@@ -616,6 +616,73 @@ fn transient_tables_case(threaded: bool) {
     assert_no_debug_errors(&host.device);
 }
 
+fn depth_bounds_case(threaded: bool) {
+    const LISTS: u64 = 32;
+    const SETS: u32 = 1024;
+
+    let host = host::host().unwrap();
+    if !host.depth_bounds() {
+        eprintln!("WARP depth bounds: unavailable on this runtime (DepthBoundsTestSupported is false)");
+        return;
+    }
+    let queue = make_queue(0);
+    let alloc = Title::make::<ID3D12CommandAllocator>(|iid, out| list::create_allocator(null(), 0, iid, out));
+    let list = Title::make::<ID3D12GraphicsCommandList>(|iid, out|
+        list::create_list(null(), 0, 0, alloc.0, null(), iid, out));
+    let done = Title::make::<ID3D12Fence>(|iid, out| fence::create(null(), 0, 0, iid, out));
+    let source = buffer(&host.device, 256, false);
+    let dest = buffer(&host.device, 256, true);
+    let mut records = Vec::new();
+    let mut executes = Vec::new();
+    for pass in 0..=LISTS {
+        if pass != 0 {
+            assert_eq!(call!(alloc.0, 8, () -> i32), S_OK);
+            assert_eq!(call!(list.0, 10, (This, This) -> i32, alloc.0, null()), S_OK);
+        }
+        let recording = list::host_list(list.0).unwrap();
+        let started = Instant::now();
+        for i in 0..SETS {
+            let lower = i as f32 / (2 * SETS) as f32;
+            call!(list.0, 68, (f32, f32) -> (), lower, 1.0 - lower);
+        }
+        let record = started.elapsed();
+        // SAFETY: the buffers outlive the fence; the source promotes to COPY_SOURCE.
+        unsafe { recording.list.CopyBufferRegion(&dest, 0, &source, 0, 256) };
+        assert_eq!(call!(list.0, 9, () -> i32), S_OK);
+        let started = Instant::now();
+        call!(queue.0, 33, (u32, *const This, u64, u32) -> (), 1, &list.0, pass + 1, 0);
+        let execute = started.elapsed();
+        assert_eq!(call!(queue.0, 14, (This, u64) -> i32, done.0, pass + 1), S_OK);
+        while fence::value(done.0) <= pass {
+            assert!(started.elapsed() < Duration::from_secs(10), "depth-bounds submission did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        crate::submitter::drain();
+        if pass == 0 {
+            PREPARATIONS.lock().unwrap().clear();
+        } else {
+            records.push(record);
+            executes.push(execute);
+        }
+    }
+    let preparations = std::mem::take(&mut *PREPARATIONS.lock().unwrap());
+    assert_eq!(preparations.len(), LISTS as usize);
+    assert!(preparations.iter().all(|&(_, on_thread, _)| on_thread == threaded));
+    let p95 = |mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        samples[samples.len() * 95 / 100]
+    };
+    eprintln!(
+        "WARP depth bounds {}: {LISTS} lists, {SETS} sets/list, setter recording p95 {:?}, CPU prep p95 {:?}, Execute p95 {:?}",
+        if threaded { "threaded" } else { "inline" },
+        p95(records),
+        p95(preparations.into_iter().map(|(_, _, elapsed)| elapsed).collect()),
+        p95(executes),
+    );
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("WARP device survived depth-bounds lists");
+    assert_no_debug_errors(&host.device);
+}
+
 fn run(threaded: bool) {
     let runtime = init_runtime();
     host::init_warp(&runtime).expect("create larp-gpu host on WARP with enhanced barriers");
@@ -678,4 +745,5 @@ fn run(threaded: bool) {
     PREPARATIONS.lock().unwrap().clear();
     heap_pass_case(threaded);
     transient_tables_case(threaded);
+    depth_bounds_case(threaded);
 }
