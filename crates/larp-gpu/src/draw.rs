@@ -3848,7 +3848,9 @@ impl State {
         #[cfg(test)]
         crate::warp_submit::note_discovery(discovery, slots.len(), spans.len());
         let discovery_us = discovery.as_micros() as u64;
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        // Only the two log events need the total. Their field expressions
+        // are evaluated only when the event is enabled.
+        let span_mib = || spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20;
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3904,7 +3906,7 @@ impl State {
                 if all { "every slot" } else { "those named since the last pass" },
                 views,
                 spans.len(),
-                bytes >> 20,
+                span_mib(),
                 whole_n,
                 whole_bytes >> 20,
                 held_n,
@@ -3921,7 +3923,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies = spans.len(),
-                mb = bytes >> 20,
+                mb = span_mib(),
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
