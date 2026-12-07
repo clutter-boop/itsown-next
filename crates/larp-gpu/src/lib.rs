@@ -197,6 +197,11 @@ pub fn compress_dxil() -> bool {
 pub fn share_created_shaders() -> bool {
     pipeline::share_created_shaders()
 }
+/// Whether the first creation-list save streams its shader index (on by
+/// default), for the startup defaults line.
+pub fn stream_shader_index() -> bool {
+    pipeline::stream_shader_index()
+}
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {
