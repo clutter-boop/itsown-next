@@ -180,6 +180,11 @@ pub fn watch_split() -> bool {
 pub fn dxil_survey() -> bool {
     dxilsurvey::on()
 }
+/// Whether the layer packs its retained host DXIL in RAM (on by default),
+/// for the startup defaults line. This does not select a translation.
+pub fn compress_dxil() -> bool {
+    pipeline::compress_dxil()
+}
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {
