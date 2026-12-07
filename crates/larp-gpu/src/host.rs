@@ -499,14 +499,22 @@ fn log_memory() {
         return;
     }
     let mb = |bytes: u64| bytes >> 20;
-    let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: our own process and a sized structure.
-    let process = (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) } != 0).then(|| {
+    let census = commit_census();
+    let extended = if census { private_working_set_counters() } else { None };
+    let counts = if let Some(p) = extended {
+        Some((p.PagefileUsage, p.WorkingSetSize, p.PeakPagefileUsage))
+    } else {
+        let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) } != 0)
+            .then_some((p.PagefileUsage, p.WorkingSetSize, p.PeakPagefileUsage))
+    };
+    let process = counts.map(|(commit, working_set, peak)| {
         format!(
             "{} MB committed (private), {} MB of it in physical memory, peak {} MB",
-            mb(p.PagefileUsage as u64),
-            mb(p.WorkingSetSize as u64),
-            mb(p.PeakPagefileUsage as u64)
+            mb(commit as u64),
+            mb(working_set as u64),
+            mb(peak as u64)
         )
     });
     let pc = pc_memory().map(|pc| {
@@ -527,6 +535,50 @@ fn log_memory() {
         process.unwrap_or_else(none),
         pc.unwrap_or_else(none),
         card.unwrap_or_else(none)
+    );
+    if census {
+        log_commit_census(
+            counts.map(|(commit, working_set, _)| (commit as u64, working_set as u64)),
+            extended.map(|p| p.PrivateWorkingSetSize as u64),
+        );
+    }
+}
+
+pub(super) fn commit_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMMIT_CENSUS").as_deref() != Ok("0"))
+}
+
+/// The companion to the process and system totals, taken on the same
+/// sweep. Total working set includes shared pages and so cannot be
+/// subtracted from private commit to tell what is not resident. The private
+/// working set is the resident part; the rest of private commit need not
+/// have been paged out (it may never have been touched). The arena's commit
+/// is part of the process's private total, not another charge to add to it.
+/// The arena and discard counts are read as they stand, without taking the
+/// pager's lock or looking at any of its pages.
+fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u64>) {
+    struct Mib(Option<u64>);
+    impl std::fmt::Display for Mib {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.0 {
+                Some(bytes) => write!(f, "{} MiB", bytes >> 20),
+                None => f.write_str("unknown"),
+            }
+        }
+    }
+    let (reserved, committed) = crate::pager::commit_census();
+    let discarded = crate::streamed::discarded_or_reset_bytes();
+    tracing::info!(
+        "memory commit census: private commit {}, total working set {}, private working set {}; \
+         streaming arena: {} MiB reserved, {} MiB process-private commit (allocator-accounted), \
+         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable)",
+        Mib(process.map(|(commit, _)| commit)),
+        Mib(process.map(|(_, working_set)| working_set)),
+        Mib(private_working_set),
+        reserved >> 20,
+        committed >> 20,
+        discarded >> 20,
     );
 }
 
@@ -1318,33 +1370,33 @@ pub(crate) fn private_bytes() -> u64 {
 pub(crate) fn private_resident() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
-    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
-    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        _page_faults: u32,
-        _before: [usize; 6],
-        pagefile: usize,
-        _between: [usize; 2],
-        private_working_set: usize,
-        _shared_commit: u64,
+    if let Some(c) = private_working_set_counters()
+        && c.PrivateWorkingSetSize != 0
+    {
+        return c.PrivateWorkingSetSize as u64;
     }
-    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-    // SAFETY: our own process; the structure begins as the short form does
-    // and `cb` says its whole size, which is what the call may fill.
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PagefileUsage as u64
+}
+
+/// Asks for the private working set with the other process counts in the
+/// same call. Older systems and compatibility layers may accept the
+/// longer buffer but only fill a shorter form; an untouched field is not
+/// a zero working set. Never substitute the private commit for this field.
+fn private_working_set_counters() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        PrivateWorkingSetSize: usize::MAX,
+        ..Default::default()
+    };
+    // SAFETY: our own process, with a buffer whose first fields are those
+    // of the short form and whose size is passed to the call.
     let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if filled && c.private_working_set != 0 {
-        return c.private_working_set as u64;
-    }
-    // The short form, which every system fills.
-    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: as above; the short form is the structure's beginning, up
-    // to the peak of `PagefileUsage`.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.pagefile as u64
+    (filled && c.PrivateWorkingSetSize != usize::MAX).then_some(c)
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -5306,7 +5358,7 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(why: usize, part: crate::submitzones::Kind, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -5317,7 +5369,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
-    let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
+    let zone = crate::submitzones::within(part);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
     while !done(&line) {
@@ -8053,7 +8105,10 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    {
+                        let _wait = crate::submitzones::within(crate::submitzones::Kind::CardFence);
+                        wait_card(self.event, "a submission waited for at once");
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -8542,7 +8597,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, crate::submitzones::Kind::RelayListCap, |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -8639,7 +8694,21 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        use crate::submitzones::Kind;
+        // The report of a slow call separates the list cap (which only
+        // waits for room) from the compare result area (which must empty
+        // the line). The periodic settle counters still count both in
+        // WHY_MOST.
+        let part = match why {
+            WHY_SYNC => Kind::RelaySync,
+            WHY_VALUE => Kind::RelayValue,
+            WHY_STALE => Kind::RelayRefresh,
+            WHY_RUN => Kind::RelayRun,
+            WHY_MOST => Kind::RelayResults,
+            WHY_FENCE => Kind::RelayFence,
+            _ => unreachable!("reason for a full settle: {why}"),
+        };
+        relay_wait(why, part, |line| line.line.is_empty() && !line.settling);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -8702,7 +8771,7 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, crate::submitzones::Kind::RelayRead, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -8842,7 +8911,7 @@ impl Host {
                 let settling = std::time::Instant::now();
                 {
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                    relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                    relay_wait(WHY_READ, crate::submitzones::Kind::RelayRead, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                 }
                 let waited = settling.elapsed();
                 CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -8894,7 +8963,7 @@ impl Host {
                     let waiting = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| !met(line));
+                        relay_wait(WHY_READ, crate::submitzones::Kind::RelayRead, |line| !met(line));
                     }
                     let waited = waiting.elapsed();
                     FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
@@ -9138,8 +9207,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                        let waiting = crate::submitzones::within(crate::submitzones::Kind::CardFence);
                         // A submission the card has not finished in 5 s is
                         // named with what it holds, then waited for as
                         // before: a title that waits on it gives up
@@ -9164,9 +9232,9 @@ impl Host {
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             WaitForSingleObject(self.event, INFINITE);
                         }
+                        drop(waiting);
                         stood(started);
                         working(true);
                     }
@@ -12232,6 +12300,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let _report = crate::submitzones::within(crate::submitzones::Kind::PresentReport);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -12798,7 +12867,7 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(swap_present(&p.swap_chain));
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -12979,6 +13048,16 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+/// Presents the buffer already queued to this swap chain. The call may
+/// enter Streamline's present hook; only the call itself, not result
+/// reporting or preparation of a generated frame, is timed here.
+pub(crate) fn swap_present(swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+    let flags = present_flags();
+    let _present = crate::submitzones::within(crate::submitzones::Kind::SwapPresent);
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    unsafe { swap_chain.Present(0, flags) }
 }
 
 /// What a list notes as its last use of a texture for every use that

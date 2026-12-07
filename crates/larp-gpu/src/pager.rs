@@ -975,6 +975,17 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of address space reserved for this arena and bytes of private
+/// commit accounted for by the allocator. Reservation alone costs no
+/// commit for its pages; the other number counts the pages committed for
+/// hand-outs, including ones whose contents were discarded, less those
+/// successfully decommitted. It can run high after a failed decommit:
+/// the next hand-out can count the same pages again as committed. This is
+/// a reading of our counters, not a walk of the system's memory map.
+pub(crate) fn commit_census() -> (u64, u64) {
+    (RESERVED.load(Relaxed) as u64, COMMITTED.load(Relaxed))
+}
+
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }

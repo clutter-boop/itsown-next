@@ -177,6 +177,7 @@ pub(crate) fn drain() {
         return;
     }
     let _zone = larp_tracy::zone!("submissions: wait for the submission thread");
+    let _wait = crate::submitzones::within(crate::submitzones::Kind::SubmitDrain);
     let mut line = lock();
     while !line.dead && (line.busy || !line.jobs.is_empty()) {
         line = EMPTIED.wait(line).unwrap_or_else(|e| e.into_inner());

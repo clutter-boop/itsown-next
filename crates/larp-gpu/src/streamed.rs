@@ -179,6 +179,15 @@ fn give_up(pages: &[(usize, usize)]) {
     crate::mips::given_up(discarded, reset, refused);
 }
 
+/// Bytes of loaded texture pages whose contents the system took back
+/// since the start. Both discard and reset leave the address range
+/// committed. A page can be given up again on a later placement, or
+/// decommitted when its block goes back, so this is neither a count of
+/// distinct pages nor a measure of what could be decommitted now.
+pub(crate) fn discarded_or_reset_bytes() -> u64 {
+    crate::mips::given_up_bytes()
+}
+
 /// The title finished writing the vertices of a vertex-buffer editor copy
 /// whose vertex buffer is `len` bytes at `memory` (0 if the owner has no
 /// copy): its bytes go up into the buffer's piece (`crate::pieces`). Called
