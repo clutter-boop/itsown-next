@@ -39,10 +39,9 @@ pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 
-/// Logs, once at the start, whether each feature that is on by default and
-/// has only an off switch is on, with that switch: so a log always says what
-/// ran, without a look at the environment it was started with. Each one's
-/// own line follows from asking it here.
+/// Logs, once at the start, whether each feature is on, with its switch:
+/// so a log always says what ran, without a look at the environment it was
+/// started with. Each one's own line follows from asking it here.
 pub fn report_defaults() {
     let state = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
@@ -55,7 +54,7 @@ pub fn report_defaults() {
          write-watch askings split by reservation {} (LARP_WATCH_SPLIT=0), the Reflex sleep before the game tick {} \
          (LARP_REFLEX_SLEEP=0), the heap slot shift load skipped where it can be {} (LARP_SKIP_HEAP_SHIFT=0), \
          constant and nested shader UMin/UMax clamps \
-         folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=0), \
+         folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=1 turns it on), \
          the DXIL survey {} (LARP_DXIL_SURVEY=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
