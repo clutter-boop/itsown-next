@@ -555,8 +555,8 @@ pub(super) fn commit_census() -> bool {
 /// working set is the resident part; the rest of private commit need not
 /// have been paged out (it may never have been touched). The arena's commit
 /// is part of the process's private total, not another charge to add to it.
-/// The arena and discard counts are read as they stand, without taking the
-/// pager's lock or looking at any of its pages.
+/// The arena and discard counts and the CPU snapshot capacities are read
+/// as they stand, without taking an allocator's lock or looking at pages.
 fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u64>) {
     struct Mib(Option<u64>);
     impl std::fmt::Display for Mib {
@@ -569,16 +569,20 @@ fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u6
     }
     let (reserved, committed) = crate::pager::commit_census();
     let discarded = crate::streamed::discarded_or_reset_bytes();
+    let (shadow_active, shadow_idle) = crate::shadow::snapshot_census();
     tracing::info!(
         "memory commit census: private commit {}, total working set {}, private working set {}; \
          streaming arena: {} MiB reserved, {} MiB process-private commit (allocator-accounted), \
-         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable)",
+         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable); \
+         shadow snapshots: {} MiB active, {} MiB idle (buffer capacity)",
         Mib(process.map(|(commit, _)| commit)),
         Mib(process.map(|(_, working_set)| working_set)),
         Mib(private_working_set),
         reserved >> 20,
         committed >> 20,
         discarded >> 20,
+        shadow_active >> 20,
+        shadow_idle >> 20,
     );
 }
 
@@ -1508,8 +1512,7 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
+    HOST.get_or_init(|| match create(None) {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
@@ -1517,6 +1520,17 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn init_warp(runtime: &ID3D12DeviceFactory) -> windows::core::Result<()> {
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
+    let adapter: IDXGIAdapter = unsafe { factory.EnumWarpAdapter()? };
+    let host = create(Some((&adapter, runtime)))?;
+    assert!(HOST.set(Some(host)).is_ok(), "test process already initialized the layer host");
+    Ok(())
 }
 
 /// The native host's adapter and, when DXGI reports it, its user-mode
@@ -1530,7 +1544,7 @@ pub(crate) fn native_pso_adapter() -> Option<String> {
     Some(format!("{:x}:{:x}:{:x}:{:x}:{driver:?}", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision))
 }
 
-fn create() -> windows::core::Result<Host> {
+fn create(warp: Option<(&IDXGIAdapter, &ID3D12DeviceFactory)>) -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -1546,7 +1560,7 @@ fn create() -> windows::core::Result<Host> {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
         let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
-        if debug {
+        if debug && warp.is_none() {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
                 Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
@@ -1582,7 +1596,11 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        if let Some((adapter, runtime)) = warp {
+            runtime.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        } else {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before any swap chain is made.
         crate::streamline::init(&device);
@@ -4128,6 +4146,37 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn warp_relay_status() -> String {
+    let Ok(line) = LINE.try_lock() else {
+        return "relay line unavailable".into();
+    };
+    let pending: Vec<_> = line.line.iter().map(|item| match item {
+        Late::Run(flight) => format!("run {}: q{} fence {}", flight.number, flight.queue, flight.fence),
+        Late::Write(at, what, bytes, mark) => format!("write {at:#x}: {what:?} ({bytes} bytes, fence {mark})"),
+        Late::Signal(fence, value) => format!("signal {:p}: {value}", fence.as_raw()),
+    }).collect();
+    format!(
+        "started={}, landed={}, settling={}, poke={}, pending={pending:?}, writes landing={:?}",
+        STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire), line.settling, line.poke, line.in_hand,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn warp_fence_status() -> String {
+    let host = host().unwrap();
+    let sent = host.signalled.each_ref().map(|value| value.load(Ordering::Acquire));
+    let waited = host.waited.try_lock().ok().map(|waited| *waited);
+    // SAFETY: plain queries of the live WARP device and its fences.
+    unsafe {
+        let completed = host.fences.each_ref().map(|fence| fence.GetCompletedValue());
+        format!(
+            "graphics/compute completed={completed:?}, sent={sent:?}, cross-queue waits={waited:?}, copy completed={}, sent={}, device={:?}",
+            host.copy_fence.GetCompletedValue(), host.copy_sent.load(Ordering::Acquire), host.device.GetDeviceRemovedReason(),
+        )
+    }
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -9202,7 +9251,10 @@ impl Host {
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(list.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep = (prepared - started).saturating_sub(settled);
+            SUBMISSION_US[0].fetch_add(prep.as_micros() as u64, Ordering::Relaxed);
+            #[cfg(test)]
+            crate::warp_submit::note_preparation(queue, prep);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
