@@ -4144,6 +4144,37 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) fn warp_relay_status() -> String {
+    let Ok(line) = LINE.try_lock() else {
+        return "relay line unavailable".into();
+    };
+    let pending: Vec<_> = line.line.iter().map(|item| match item {
+        Late::Run(flight) => format!("run {}: q{} fence {}", flight.number, flight.queue, flight.fence),
+        Late::Write(at, what, bytes, mark) => format!("write {at:#x}: {what:?} ({bytes} bytes, fence {mark})"),
+        Late::Signal(fence, value) => format!("signal {:p}: {value}", fence.as_raw()),
+    }).collect();
+    format!(
+        "started={}, landed={}, settling={}, poke={}, pending={pending:?}, writes landing={:?}",
+        STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire), line.settling, line.poke, line.in_hand,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn warp_fence_status() -> String {
+    let host = host().unwrap();
+    let sent = host.signalled.each_ref().map(|value| value.load(Ordering::Acquire));
+    let waited = host.waited.try_lock().ok().map(|waited| *waited);
+    // SAFETY: plain queries of the live WARP device and its fences.
+    unsafe {
+        let completed = host.fences.each_ref().map(|fence| fence.GetCompletedValue());
+        format!(
+            "graphics/compute completed={completed:?}, sent={sent:?}, cross-queue waits={waited:?}, copy completed={}, sent={}, device={:?}",
+            host.copy_fence.GetCompletedValue(), host.copy_sent.load(Ordering::Acquire), host.device.GetDeviceRemovedReason(),
+        )
+    }
+}
+
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
 const WHY_VALUE: usize = 4;

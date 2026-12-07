@@ -302,7 +302,7 @@ fn worker(
         }
         phases.wait();
         if (round + 1) % IN_FLIGHT == 0 {
-            wait_finished(lane.done.0, value);
+            wait_finished(lane, index, round, producer);
             if producer {
                 inputs.clear();
             } else {
@@ -318,12 +318,39 @@ fn worker(
     times
 }
 
-fn wait_finished(fence: This, wanted: u64) {
+fn wait_finished(lane: &Lane, index: usize, round: usize, producer: bool) {
+    let wanted = round as u64 + 1;
     let start = Instant::now();
-    while fence::value(fence) < wanted {
-        assert!(start.elapsed() < Duration::from_secs(10), "timed out at fence {} waiting for {wanted}", fence::value(fence));
+    while fence::value(lane.done.0) < wanted {
+        if start.elapsed() >= Duration::from_secs(10) {
+            dump_timeout(lane, index, round, producer, wanted);
+        }
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn dump_timeout(lane: &Lane, index: usize, round: usize, producer: bool, wanted: u64) -> ! {
+    use std::sync::atomic::AtomicBool;
+    static DUMPING: AtomicBool = AtomicBool::new(false);
+    if DUMPING.swap(true, Relaxed) {
+        loop {
+            thread::park();
+        }
+    }
+    let marks = lane.marks.each_ref().map(|mark| {
+        let mut bytes = [0; 8];
+        let address = mark.get().cast::<u8>();
+        (address as usize, host::read_title(address, &mut bytes).then(|| u64::from_le_bytes(bytes)))
+    });
+    eprintln!(
+        "WARP submit fence timeout: lane {index}, round {round}, producer={producer}, target={wanted}; title ready {:p}={}, done {:p}={}; producer marks {marks:x?}",
+        lane.ready.0, fence::value(lane.ready.0), lane.done.0, fence::value(lane.done.0),
+    );
+    eprintln!("submitter: {}", crate::submitter::warp_status());
+    eprintln!("relay: {}", host::warp_relay_status());
+    eprintln!("held queues: {:#?}", queue::held_report());
+    eprintln!("host fences: {}", host::warp_fence_status());
+    std::process::exit(1);
 }
 
 fn check_slot(lane: &Lane, index: usize, round: usize) {
