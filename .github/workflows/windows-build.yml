@@ -68,3 +68,7 @@ jobs:
 
       - name: WARP shader performance tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_perf -- --nocapture
+
+      - name: WARP layer submission stress (threaded and inline)
+        timeout-minutes: 10
+        run: ./tools/warp-submit.ps1
