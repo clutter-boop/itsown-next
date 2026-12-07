@@ -178,6 +178,11 @@ pub fn dxil_survey() -> bool {
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
 }
+/// Whether full warmup retains live graphics PSOs from previous slow
+/// gameplay demands (on by default), for the startup defaults line.
+pub fn pipeline_retain_slow() -> bool {
+    pipeline::retain_slow()
+}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()

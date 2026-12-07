@@ -917,6 +917,7 @@ mod created;
 pub(crate) mod host;
 mod make;
 mod profile;
+mod retain;
 pub use profile::use_profile_cache;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -969,6 +970,10 @@ pub fn use_pipeline_profile(build: &str) {
 
 pub(super) fn hot_warmup() -> bool {
     profile::on()
+}
+
+pub(super) fn retain_slow() -> bool {
+    retain::on()
 }
 
 pub(crate) fn note_draw_rate(draws_per_frame: f64) {

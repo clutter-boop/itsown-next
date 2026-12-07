@@ -58,7 +58,7 @@ pub fn report_defaults() {
          folded {} (LARP_FOLD_CLAMPS=0), loop-invariant shader ops hoisted {} (LARP_SHADER_LICM=0), \
          the DXIL survey {} (LARP_DXIL_SURVEY=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
-         enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0)",
+         enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), +         live retention of slow graphics PSOs in full warmup {} (LARP_PIPELINE_RETAIN_SLOW=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::upload_heap()),
@@ -76,6 +76,7 @@ pub fn report_defaults() {
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
         state(larp_gpu::pipeline_hot_warmup()),
+        state(larp_gpu::pipeline_retain_slow()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;

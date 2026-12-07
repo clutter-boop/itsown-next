@@ -166,6 +166,7 @@ pub(crate) fn save_created() {
         _ => {}
     }
     super::profile::save();
+    super::retain::save();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -488,9 +489,11 @@ pub(crate) fn pipeline(
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            let took = created.elapsed();
+            super::make::note_driver_create(took);
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    COUNTS.with_blob[kind].add(took);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::hostmem::pipeline(&pso, KINDS[kind] == "compute");
@@ -534,9 +537,12 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let took = created.elapsed();
+    super::make::note_driver_create(took);
+    let pso = pso?;
+    COUNTS.without[kind].add(took);
     MADE.fetch_add(1, Relaxed);
     crate::hostmem::pipeline(&pso, KINDS[kind] == "compute");
     crate::host::trail(|| {
@@ -689,7 +695,9 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && !super::profile::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::profile::waiting() && !super::retain::waiting()
+        && WRITTEN.load(Relaxed) == written
+    {
         return;
     }
     LAST.store(now, Relaxed);

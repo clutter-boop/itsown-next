@@ -2,12 +2,69 @@
 //! menu and entry sample can replace a prior whole sample; corruption or
 //! truncation must never turn an old full warmup into an empty hot gate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const HEADER: &str = "VICPSOUSE1";
 pub const BEFORE_LIMIT: usize = 512;
 pub const AFTER_LIMIT: usize = 2048;
+
+/// Bound the number of extra live graphics PSOs, independently of the
+/// creation history. Only exact keys with measured in-play waits qualify;
+/// retain the worst waits rather than letting a busy route replace them
+/// with a long tail of smaller hitches.
+#[derive(Default)]
+pub struct Slow(HashMap<String, u64>);
+
+impl Slow {
+    pub const LIMIT: usize = 128;
+    /// A 32-digit key, one space, up to 20 decimal digits, and a newline.
+    pub const MAX_BYTES: usize = Self::LIMIT * 54;
+
+    pub fn record(&mut self, key: &str, us: u64) -> bool {
+        if let Some(previous) = self.0.get_mut(key) {
+            if us <= *previous {
+                return false;
+            }
+            *previous = us;
+        } else {
+            if self.0.len() >= Self::LIMIT {
+                let (least, cost) = self.0.iter().min_by_key(|(key, cost)| (**cost, *key)).unwrap();
+                if us <= *cost {
+                    return false;
+                }
+                let least = least.clone();
+                self.0.remove(&least);
+            }
+            self.0.insert(key.to_owned(), us);
+        }
+        true
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    pub fn decode(text: &str) -> Self {
+        let mut slow = Self::default();
+        for (key, us) in text.lines().take(Self::LIMIT).filter_map(|line| line.split_once(' ')) {
+            if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && let Ok(us) = us.parse()
+            {
+                slow.record(key, us);
+            }
+        }
+        slow
+    }
+
+    pub fn encode(&self) -> String {
+        let mut text = String::new();
+        for (key, us) in &self.0 {
+            let _ = writeln!(text, "{key} {us}");
+        }
+        text
+    }
+}
 
 /// The variant uses the base creation record, not a separate record;
 /// distinguish the two variants even when the base key is the same.
@@ -80,6 +137,25 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_history_keeps_the_worst_exact_keys_within_its_budget() {
+        let key = |i: usize| format!("{i:032x}");
+        let mut slow = Slow::default();
+        for i in 0..Slow::LIMIT {
+            assert!(slow.record(&key(i), i as u64 + 1));
+        }
+        assert!(!slow.record(&key(Slow::LIMIT), 1));
+        assert!(slow.record(&key(Slow::LIMIT), 1000));
+        assert!(slow.record(&key(1), 2000));
+        assert!(!slow.record(&key(1), 1999));
+        let text = slow.encode();
+        assert!(text.len() <= Slow::MAX_BYTES);
+        let decoded = Slow::decode(&text);
+        assert_eq!(decoded.0, slow.0);
+        assert_eq!(decoded.keys().count(), Slow::LIMIT);
+        assert!(!decoded.0.contains_key(&key(0)));
+    }
 
     #[test]
     fn preserves_first_use_order_and_exact_quad() {
