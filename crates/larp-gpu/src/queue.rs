@@ -402,13 +402,14 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// where a fence may have moved: after a signal and after a submission (a
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
-/// [`RELEASING`].
-pub(crate) fn release_held(all: bool, by: Releaser) {
+/// [`RELEASING`]. Returns whether anything held was released.
+pub(crate) fn release_held(all: bool, by: Releaser) -> bool {
     if lock(&WAITING).is_empty() {
-        return;
+        return false;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let mut queues = releasing(by);
+    let mut released = false;
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -564,8 +565,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         if !moved {
             break;
         }
+        released = true;
     }
     stands_at_value(at_value);
+    released
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -1018,6 +1021,21 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// A pass can hand the submission thread the writes that meet the next
+/// pass's waits. Drain outside `RELEASING` so those writes are visible to
+/// `crate::host::late_met`. Bound the retries in case the title keeps
+/// adding work from another thread while the present is in progress.
+fn release_before_present(mut release: impl FnMut() -> bool, mut drain: impl FnMut()) {
+    const PASSES: usize = 64;
+    drain();
+    for _ in 0..PASSES {
+        if !release() {
+            break;
+        }
+        drain();
+    }
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1040,18 +1058,7 @@ extern "system" fn present(
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
-    if crate::host::late() {
-        // A write handed to the submission thread and not yet sent is not
-        // among the flights `crate::host::late_met` looks at: a wait it
-        // meets would read as unmet here and be passed so just below,
-        // ahead of the write, where the queue it was for runs what stands
-        // behind the wait without the order the wait asks for (on the
-        // other host queue, nothing then puts that write ahead of it).
-        // Everything handed is sent first, so such a wait is met behind
-        // the write's mark like any other.
-        crate::submitter::drain();
-        release_held(false, Releaser::Present);
-    }
+    release_before_present(|| release_held(false, Releaser::Present), crate::submitter::drain);
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
     //
@@ -1235,3 +1242,45 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::release_before_present;
+    use std::cell::Cell;
+
+    #[test]
+    fn present_rechecks_waits_after_released_writes_are_published() {
+        let published = Cell::new(0);
+        let handed = Cell::new(1);
+        let passes = Cell::new(0);
+        release_before_present(
+            || {
+                passes.set(passes.get() + 1);
+                assert_eq!(published.get(), handed.get());
+                if published.get() == 3 {
+                    return false;
+                }
+                handed.set(handed.get() + 1);
+                true
+            },
+            || published.set(handed.get()),
+        );
+        assert_eq!(published.get(), 3);
+        assert_eq!(passes.get(), 3);
+    }
+
+    #[test]
+    fn present_bounds_rechecks_with_continuous_progress() {
+        let passes = Cell::new(0);
+        let drains = Cell::new(0);
+        release_before_present(
+            || {
+                passes.set(passes.get() + 1);
+                true
+            },
+            || drains.set(drains.get() + 1),
+        );
+        assert_eq!(passes.get(), 64);
+        assert_eq!(drains.get(), passes.get() + 1);
+    }
+}
