@@ -100,6 +100,24 @@ impl Heap {
 }
 
 #[derive(Default)]
+struct Occupancy {
+    live: u64,
+    empty: u64,
+    partial_free: u64,
+}
+
+impl Occupancy {
+    fn count(&mut self, free: u64) {
+        self.live += 1;
+        if free == HEAP {
+            self.empty += 1;
+        } else {
+            self.partial_free += free;
+        }
+    }
+}
+
+#[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
@@ -449,30 +467,32 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// For the line of `crate::made`: the allocator keeps one fully empty
-/// heap of each kind for reuse. Count those retained whole, not free
-/// pieces in heaps that still have live buffers. Take both occupancy and
+/// heap of each kind for reuse. Separate whole empty card heaps from the
+/// free pieces of heaps that still have live buffers or tiles: only the
+/// former can go back without moving anything. Take both occupancy and
 /// churn under the existing census lock, and let go before logging.
 pub(crate) fn report() -> [u64; 5] {
-    let (heaps, upload, readback) = {
+    let (heaps, rows) = {
         let mut pools = pools();
         let mut heaps: u64 = 0;
         let rows = pools.each_mut().map(|p| {
-            let (mut live, mut empty) = (0u64, 0u64);
+            let mut use_of = Occupancy::default();
             for h in p.heaps.iter().flatten() {
-                live += 1;
-                empty += u64::from(h.empty());
+                use_of.count(h.free_bytes);
             }
-            heaps += live;
-            (live, empty, std::mem::take(&mut p.made), std::mem::take(&mut p.released))
+            heaps += use_of.live;
+            (use_of, std::mem::take(&mut p.made), std::mem::take(&mut p.released))
         });
-        (heaps, rows[Kind::Upload as usize], rows[Kind::ReadBack as usize])
+        (heaps, rows)
     };
-    let (un, ue, um, ur) = upload;
-    let (rn, re, rm, rr) = readback;
+    let (Occupancy { live: un, empty: ue, .. }, um, ur) = &rows[Kind::Upload as usize];
+    let (Occupancy { live: rn, empty: re, .. }, rm, rr) = &rows[Kind::ReadBack as usize];
+    let (Occupancy { live: cn, empty: ce, partial_free }, cm, cr) = &rows[Kind::Card as usize];
     tracing::info!(
         "placed buffer heaps: upload {ue}/{un} empty ({} MiB retained empty), {um} made, {ur} released; \
-         readback {re}/{rn} empty ({} MiB retained empty), {rm} made, {rr} released",
-        ue * (HEAP >> 20), re * (HEAP >> 20),
+         readback {re}/{rn} empty ({} MiB retained empty), {rm} made, {rr} released; \
+         card {ce}/{cn} empty ({} MiB retained empty), {:.1} MiB free in nonempty heaps, {cm} made, {cr} released",
+        ue * (HEAP >> 20), re * (HEAP >> 20), ce * (HEAP >> 20), *partial_free as f64 / (1 << 20) as f64,
     );
     [
         COUNT[0].load(Ordering::Relaxed),
@@ -481,4 +501,20 @@ pub(crate) fn report() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEAP, Occupancy, STEP};
+
+    #[test]
+    fn only_wholly_empty_heaps_are_counted_as_retained_spares() {
+        let mut occupancy = Occupancy::default();
+        for free in [0, HEAP, HEAP - STEP, STEP * 2] {
+            occupancy.count(free);
+        }
+        assert_eq!(occupancy.live, 4);
+        assert_eq!(occupancy.empty, 1);
+        assert_eq!(occupancy.partial_free, HEAP + STEP);
+    }
 }
