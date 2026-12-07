@@ -76,6 +76,18 @@ groupshared uint largest_asked;
 groupshared uint all_asked;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (kind == 10u) {
+        // Initialize every possible record, including the tail of a counted
+        // execution. Only ExecuteIndirect reads the title's count buffer.
+        if (id.x < records) {
+            uint at = id.x * (stride / 4u);
+            uint src = (args_offset / 4u) + at;
+            dst_args[at] = min(src_args[src], 65535u);
+            dst_args[at + 1u] = min(src_args[src + 1u], 1u);
+            dst_args[at + 2u] = min(src_args[src + 2u], 1u);
+        }
+        return;
+    }
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -385,6 +397,42 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+pub(crate) const MESH: u32 = 10;
+
+/// A mesh dispatch is one-dimensional on the host, so the per-dimension
+/// limit is tighter than the 2^22 total group limit.
+pub(crate) fn mesh_groups(x: u32) -> u32 {
+    x.min(PART)
+}
+
+const CLAMP_THREADS: u32 = 64;
+
+fn mesh_bytes(stride: u32, records: u32, offset: u64) -> Option<u64> {
+    if records.div_ceil(CLAMP_THREADS) > PART {
+        return None;
+    }
+    validate_layout((MESH, stride, records), offset, None)
+}
+
+/// Makes a separate argument record on the GPU after its producer, without
+/// modifying title memory or reading it back. In mesh mode the clamp only
+/// reads the arguments and writes the scratch records; it needs no budget.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = mesh_bytes(stride, records, src.1)?;
+    let c = clamp()?;
+    let (dst, at) = list.indirect_slot(bytes)?;
+    // SAFETY: the scratch buffer is live and has UAV support. Mesh mode
+    // doesn't touch the budget binding.
+    let unused_budget = unsafe { dst.GetGPUVirtualAddress() };
+    clamp_into_at(list, c, (&dst, at), unused_budget, src, None, (MESH, stride, records), 0)
+        .then_some((dst, at))
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -716,7 +764,32 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            l.Dispatch(records.div_ceil(CLAMP_THREADS), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_group_count_is_bounded_before_direct_dispatch() {
+        for x in [0, 1, 65_534, 65_535] {
+            assert_eq!(mesh_groups(x), x);
+        }
+        for x in [65_536, 1 << 22, u32::MAX] {
+            assert_eq!(mesh_groups(x), 65_535);
+        }
+    }
+
+    #[test]
+    fn mesh_clamp_layout_cannot_dispatch_beyond_the_host_limit() {
+        assert_eq!(mesh_bytes(12, 1, 0), Some(12));
+        assert_eq!(mesh_bytes(16, 2, 4), Some(32));
+        assert_eq!(mesh_bytes(12, 65_535 * 64, 0), Some(12 * 65_535 * 64));
+        assert_eq!(mesh_bytes(12, 65_535 * 64 + 1, 0), None);
+        assert_eq!(mesh_bytes(8, 1, 0), None);
+        assert_eq!(mesh_bytes(12, 1, 2), None);
     }
 }
