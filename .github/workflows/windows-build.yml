@@ -53,3 +53,12 @@ jobs:
 
       - name: Check the diagnostics build
         run: cargo +stable-x86_64-pc-windows-msvc check -p larp --features diagnostics
+
+      - name: Rust tests (portable and layer bookkeeping)
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader -p larp-core -p larp-pe -p larp-formats -p larp-pipeline -p larp-game -p larp-gpu -p larp-hle
+
+      - name: Performance summary tests
+        run: python -B -m unittest discover -s tools
+
+      - name: WARP shader stability tests
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_stability -- --nocapture
