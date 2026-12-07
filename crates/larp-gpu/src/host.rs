@@ -12561,11 +12561,12 @@ impl Meter {
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         let [discovery, full_passes, full_us, submitting] =
             crate::draw::HEAP_PASS_COST.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let unchanged = crate::draw::HEAP_PASS_UNCHANGED.swap(0, Ordering::Relaxed) as f64 / frames;
         let ms_frame = |us| us as f64 / 1e3 / frames;
         tracing::info!(
             "heap pass cost per frame: {picked:.2} passes, {picked_ms:.3} ms in passes ({:.3} ms through span discovery, \
              {full_passes} full passes this window took {:.3} ms/frame); {:.3} ms recording span uses after submit-side passes; \
-             {picked_views:.0} slots looked at, {picked_copies:.0} host-copy spans",
+             {picked_views:.0} slots looked at, {picked_copies:.0} host-copy spans; {unchanged:.0} unchanged re-reads skipped/frame",
             ms_frame(discovery), ms_frame(full_us), ms_frame(submitting),
         );
         crate::copyback::readbacks::capacity_line(frames);

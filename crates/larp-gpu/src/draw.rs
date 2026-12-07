@@ -1604,6 +1604,7 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// total pass work, and time to record span uses on the submitting thread.
 /// The refresh steps that run later are not part of either recording time.
 pub(crate) static HEAP_PASS_COST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static HEAP_PASS_UNCHANGED: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -1635,6 +1636,17 @@ struct Picked {
     watch: (u64, u64),
     /// The view table's entry the slot's record names, if it names one.
     entry: Option<u32>,
+}
+
+impl Picked {
+    fn same(&self, other: &Self) -> bool {
+        self.watch == other.watch && self.entry == other.entry && match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some((a, from, to)), Some((b, other_from, other_to))) =>
+                from == other_from && to == other_to && std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// The pass's slots of one host heap, with what names the ones to look at
@@ -1685,6 +1697,11 @@ pub(crate) fn heap_pass_on_submit() -> bool {
         }
         on
     })
+}
+
+pub(crate) fn skip_unchanged_heap_picks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SKIP_UNCHANGED_HEAP_PICKS").is_none_or(|v| v != "0"))
 }
 
 /// Placed heaps still run where they are recorded, but share the frame
@@ -3699,8 +3716,10 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let skip_unchanged = skip_unchanged_heap_picks();
+        let mut unchanged = 0;
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+            let removed = if skip_unchanged { None } else { picks.take(index) };
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3748,22 +3767,22 @@ impl State {
                 }
                 _ => None,
             };
+            let before = if skip_unchanged { picks.slots.get(&index) } else { removed.as_ref() };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
                 });
                 let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
                 });
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
@@ -3781,8 +3800,8 @@ impl State {
                         tracing::warn!(
                             slot = index,
                             found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            watched = ?before.map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                            entry = ?before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -3790,9 +3809,19 @@ impl State {
                     }
                 }
             }
+            if skip_unchanged {
+                if before.zip(now.as_ref()).is_some_and(|(old, new)| old.same(new)) {
+                    unchanged += 1;
+                    continue;
+                }
+                picks.take(index);
+            }
             if let Some(now) = now {
                 picks.put(index, now);
             }
+        }
+        if unchanged != 0 {
+            HEAP_PASS_UNCHANGED.fetch_add(unchanged, Ordering::Relaxed);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
