@@ -183,6 +183,11 @@ pub fn dxil_survey() -> bool {
 pub fn compress_dxil() -> bool {
     pipeline::compress_dxil()
 }
+/// Whether the creation list shares the shader table's containers while
+/// waiting for a save (on by default), for the startup defaults line.
+pub fn share_created_shaders() -> bool {
+    pipeline::share_created_shaders()
+}
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {

@@ -149,9 +149,45 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<FreshShader>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
+}
+
+/// A container waiting for its first save. The shader table already owns its
+/// bytes for the life of the process: the writer can keep a reference and
+/// borrow them, rather than take another copy while the note lock is held.
+/// With sharing off, the note owns the bytes as before, with the shader's
+/// logged hash in the first 16 bytes of its inline hash buffer.
+enum FreshShader {
+    Shared(Arc<Shader>),
+    Owned([u8; 32], Vec<u8>),
+}
+
+impl FreshShader {
+    fn new(shader: &Arc<Shader>, share: bool) -> Self {
+        if share {
+            Self::Shared(Arc::clone(shader))
+        } else {
+            let mut hash = [0; 32];
+            hash[..16].copy_from_slice(shader.hash.as_bytes());
+            Self::Owned(hash, shader.container.clone())
+        }
+    }
+
+    fn hash(&self) -> &str {
+        match self {
+            Self::Shared(shader) => &shader.hash,
+            Self::Owned(hash, _) => std::str::from_utf8(&hash[..16]).expect("the logged shader hash is hex"),
+        }
+    }
+
+    fn container(&self) -> &[u8] {
+        match self {
+            Self::Shared(shader) => &shader.container,
+            Self::Owned(_, container) => container,
+        }
+    }
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -164,13 +200,14 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
+    let share = super::share_created_shaders();
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.keys.insert(key.to_owned()) {
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+                noted.fresh_shaders.push(FreshShader::new(s, share));
             }
         }
     }
@@ -212,12 +249,12 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
+fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl IntoIterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut out = Vec::new();
     if whole == 0 {
         out.extend_from_slice(tag);
     }
-    for (_, body) in bodies {
+    for body in bodies {
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
     }
@@ -235,11 +272,14 @@ fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) 
 /// or nothing put aside. What a failed write leaves unwritten is put aside
 /// again.
 pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
-    let dir = super::blobs::dir()?;
+    save_in(super::blobs::dir()?, &DISK, &NOTED)
+}
+
+fn save_in(dir: &Path, disk: &Mutex<Option<Disk>>, noted: &Mutex<Option<Noted>>) -> Option<std::io::Result<(usize, usize)>> {
     // Held over the writes: one save at a time.
-    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut disk = disk.lock().unwrap_or_else(|e| e.into_inner());
     let (fresh, fresh_shaders, fresh_quads) = {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
@@ -258,24 +298,24 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             whole,
             shaders: stored.into_keys().collect(),
             shaders_whole,
-            quads: quads(),
+            quads: quads_in(dir),
         }
     });
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|shader| !disk.shaders.contains(shader.hash())).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let put_back = |new_shaders, new, new_quads: Vec<String>| {
-        if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
         }
     };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, new_shaders.iter().map(FreshShader::container)) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
+                disk.shaders.extend(new_shaders.into_iter().map(|shader| shader.hash().to_owned()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
@@ -284,7 +324,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, &new) {
+        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads);
@@ -411,10 +451,101 @@ fn shader_scan_can_close_before_later_matches() {
     assert_eq!(stored.len(), 1);
 }
 
+#[cfg(test)]
+#[test]
+fn shared_and_owned_shaders_save_the_same_bytes_and_retry_unwritten_records() {
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let scratch = std::env::temp_dir().join(format!(
+        "larp-created-shaders-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    std::fs::create_dir(&scratch).unwrap();
+    let scratch = Scratch(scratch);
+    let [stored, new] = [b"stored".as_slice(), b"new".as_slice()].map(|container| {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: blake3::hash(container).to_hex()[..16].to_owned(),
+            container: container.to_vec(),
+            translated: Default::default(),
+            quad: Default::default(),
+        })
+    });
+    let mut record = Record::new(false);
+    record.shader(&new);
+    let body = record.body();
+    let mut expected_shaders = SHADERS_TAG.to_vec();
+    for shader in [&stored, &new] {
+        expected_shaders.extend_from_slice(&(shader.container.len() as u32).to_le_bytes());
+        expected_shaders.extend_from_slice(&shader.container);
+    }
+    let mut expected_records = TAG.to_vec();
+    expected_records.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    expected_records.extend_from_slice(&body);
+
+    for share in [true, false] {
+        let dir = scratch.0.join(if share { "shared" } else { "owned" });
+        std::fs::create_dir(&dir).unwrap();
+        let shaders_file = dir.join(SHADERS_FILE);
+        let records_file = dir.join(FILE);
+        let disk = Mutex::new(None);
+        let noted = Mutex::new(Some(Noted {
+            fresh_shaders: vec![FreshShader::new(&stored, share)],
+            ..Noted::default()
+        }));
+        assert_eq!(save_in(&dir, &disk, &noted).unwrap().unwrap(), (0, 0));
+        let previous = dir.join("previous");
+        std::fs::rename(&shaders_file, &previous).unwrap();
+        std::fs::create_dir(&shaders_file).unwrap();
+        {
+            let fresh = FreshShader::new(&new, share);
+            assert_eq!(std::ptr::eq(fresh.container(), new.container.as_slice()), share);
+            let mut lock = noted.lock().unwrap();
+            let noted = lock.as_mut().unwrap();
+            noted.fresh_shaders.extend([FreshShader::new(&stored, share), fresh]);
+            noted.fresh.push(("pipeline".to_owned(), body.clone()));
+        }
+        assert!(save_in(&dir, &disk, &noted).unwrap().is_err());
+        assert!(!records_file.exists());
+        {
+            let lock = noted.lock().unwrap();
+            let noted = lock.as_ref().unwrap();
+            assert_eq!(noted.fresh_shaders.len(), 1);
+            assert_eq!(noted.fresh_shaders[0].hash(), new.hash);
+            assert_eq!(noted.fresh.len(), 1);
+        }
+
+        std::fs::remove_dir(&shaders_file).unwrap();
+        std::fs::rename(&previous, &shaders_file).unwrap();
+        std::fs::create_dir(&records_file).unwrap();
+        assert!(save_in(&dir, &disk, &noted).unwrap().is_err());
+        assert_eq!(std::fs::read(&shaders_file).unwrap(), expected_shaders);
+        assert!(noted.lock().unwrap().as_ref().unwrap().fresh_shaders.is_empty());
+
+        std::fs::remove_dir(&records_file).unwrap();
+        assert_eq!(save_in(&dir, &disk, &noted).unwrap().unwrap(), (1, 1));
+        assert_eq!(std::fs::read(&shaders_file).unwrap(), expected_shaders);
+        assert_eq!(std::fs::read(&records_file).unwrap(), expected_records);
+        assert!(save_in(&dir, &disk, &noted).is_none());
+    }
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    quads_in(dir)
+}
+
+fn quads_in(dir: &Path) -> HashSet<String> {
     let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
