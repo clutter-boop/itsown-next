@@ -6558,10 +6558,6 @@ impl State {
             ));
             return false;
         }
-        let mesh_clamp = kind == MESH && crate::indirect::mesh_clamp_on();
-        if mesh_clamp && max == 0 {
-            return true;
-        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -6600,7 +6596,6 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let use_scratch = mesh_clamp || parts.is_some();
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6612,14 +6607,9 @@ impl State {
             // it is executed (its barrier to execute-indirect after the
             // write, passed through, or its wait for the writer's value: a
             // barrier at the start of the host list after it, `crate::list`
-            // `cut`). Mesh records and dispatches executed in parts are
-            // clamped in scratch, after those same producer waits.
-            let bounded = if mesh_clamp {
-                if counter.as_ref().is_some_and(|(s, at)| !s.offset(*at).is_multiple_of(4)) {
-                    return false;
-                }
-                crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max)
-            } else if parts.is_some() {
+            // `cut`). Dispatches executed in parts are clamped in scratch
+            // after those same producer waits.
+            let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else {
                 Some((args.buffer.clone(), offset))
@@ -6640,7 +6630,7 @@ impl State {
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
-            if use_scratch || checked {
+            if parts.is_some() || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -6664,7 +6654,7 @@ impl State {
         });
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| {
-            if mesh_clamp {
+            if kind == MESH {
                 self.program_text(&format!("indirect mesh max {max} at {arguments:#x}"))
             } else {
                 self.program_text("indirect")
@@ -6678,8 +6668,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if use_scratch {
-                    Err("clamped into the scratch buffer: not read".to_owned())
+                host: if parts.is_some() {
+                    Err("clamped into the scratch buffer in parts: not read".to_owned())
                 } else {
                     Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
@@ -6718,7 +6708,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if use_scratch { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == MESH {
             crate::indirect::note_mesh_execution();
         }

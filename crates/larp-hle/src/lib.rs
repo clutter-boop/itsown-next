@@ -63,8 +63,7 @@ pub fn report_defaults() {
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
          the memory commit census {} (LARP_COMMIT_CENSUS=0), adjacent duplicate host global barriers skipped {} \
          (LARP_DEDUP_GLOBAL_BARRIERS=0), redundant ray-tracing post-build UAV barriers skipped {} \
-         (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0), \
-         indirect mesh dispatch arguments bounded {} (LARP_MESH_INDIRECT_CLAMP=0)",
+         (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::skip_unchanged_heap_picks()),
@@ -89,7 +88,6 @@ pub fn report_defaults() {
         state(larp_gpu::dedup_global_barriers()),
         state(larp_gpu::rt_skip_idle_barrier()),
         state(larp_gpu::alias_share_enabled()),
-        state(larp_gpu::mesh_indirect_clamp()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;
