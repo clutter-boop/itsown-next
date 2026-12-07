@@ -24,8 +24,9 @@
 //! - the title's present, after it has run what the queues hold and before
 //!   it presents: so nothing is handed across a frame.
 //!
-//! The thread itself never waits for itself: a drain or a send on it runs
-//! at once. It takes no lock of its own while it runs a submission.
+//! The thread itself never waits for itself: a drain on it returns at
+//! once. It drops the line's lock before running a job, which can hand
+//! more jobs to the same line.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -145,10 +146,18 @@ fn run() {
 }
 
 /// Hands `job` to the submission thread, behind what it was handed before.
-/// The job comes back to be run by the caller when the thread is off, is
-/// the caller, or is not there.
+/// A job that moves a fence can itself run a pass of
+/// [`crate::queue::release_held`]. Even there, newly released work joins the
+/// tail: an earlier pass may already have handed lists and a fence signal
+/// from the same title queue, and running the new work inline would jump
+/// ahead of both. In the WARP submission stress the card finished all its
+/// work but the title fence stayed at 91 waiting for 92: a later signal
+/// can land first and the older one can store the smaller value after it.
+/// Taking the line's lock only to append, not draining the line or running
+/// its jobs, is safe under the release lock. The job comes back to run in
+/// the caller only when the thread is off or unavailable.
 pub(crate) fn send(job: Job) -> Option<Job> {
-    if !on() || here() || !started() {
+    if !on() || !started() {
         return Some(job);
     }
     let mut line = lock();
@@ -163,9 +172,11 @@ pub(crate) fn send(job: Job) -> Option<Job> {
 
 /// Hands `item` to `run` behind what the thread holds if it holds anything
 /// (or runs a job now); else gives the item back to run in the caller's
-/// order, which is then the same.
+/// order, which is then the same. A job releasing a held queue counts as
+/// busy too: its signal belongs behind any runs it just appended and the
+/// work an earlier release already handed, not inside the current job.
 pub(crate) fn behind_handed<T: Send + 'static>(item: T, run: impl FnOnce(T) + Send + 'static) -> Option<T> {
-    if !on() || here() {
+    if !on() {
         return Some(item);
     }
     let mut line = lock();

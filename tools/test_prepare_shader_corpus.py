@@ -43,12 +43,31 @@ class PrepareShaderCorpusTests(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertFalse(self.github_env.exists())
 
-    def test_incomplete_secret_skips(self):
-        for name in SECRET_PARTS:
-            with self.subTest(name=name):
-                prepare({**self.env, name: "incomplete\n"})
+    def test_single_archive_secret(self):
+        self.env[SECRET_PARTS[0]] = encode_tar({PAIR[0]: b"mesh"}) + "\n"
+        prepare(self.env)
+        self.assertEqual((self.root / PAIR[0]).read_bytes(), b"mesh")
+        self.assertEqual(self.github_env.read_text().splitlines(), [f"LARP_SHADER_CORPUS_DIR={self.root}"])
+
+    def test_truncated_single_archive_secret_fails(self):
+        encoded = encode_tar({PAIR[0]: b"mesh"})
+        missing_trailer = base64.b64encode(base64.b64decode(encoded)[:-8]).decode()
+        for incomplete in (encoded[:len(encoded) // 8 * 4], missing_trailer):
+            with self.subTest(characters=len(incomplete)):
+                self.env[SECRET_PARTS[0]] = incomplete
+                with self.assertRaises((tarfile.TarError, EOFError)):
+                    prepare(self.env)
                 self.assertFalse(self.root.exists())
                 self.assertFalse(self.github_env.exists())
+
+    def test_second_secret_without_first_fails(self):
+        self.env[SECRET_PARTS[1]] = "incomplete\n"
+        with self.assertRaisesRegex(
+            CorpusError, r"^LARP_SHADER_CORPUS_TAR_GZ_B64_2 is set without LARP_SHADER_CORPUS_TAR_GZ_B64\.$",
+        ):
+            prepare(self.env)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.github_env.exists())
 
     def test_secret_takes_precedence_and_pairs_nested_shaders(self):
         mesh = f"nested/{PAIR[0]}"
@@ -72,8 +91,6 @@ class PrepareShaderCorpusTests(unittest.TestCase):
     def test_downloaded_zip_preserves_pairs_and_passes_bearer_header_via_stdin(self):
         self.env["LARP_SHADER_CORPUS_URL"] = "https://example.invalid/corpus.zip"
         self.env["LARP_SHADER_CORPUS_TOKEN"] = "fixture-token"
-        self.env[SECRET_PARTS[0]] = "incomplete"
-        self.env[SECRET_PARTS[1]] = " \r\n"
 
         def curl(args, *, input, stdout, stderr):
             self.assertNotIn("fixture-token", args)
