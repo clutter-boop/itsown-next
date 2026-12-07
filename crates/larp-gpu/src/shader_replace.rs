@@ -13,7 +13,9 @@
 //! the programs the layer runs are those with their replacements.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
-//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
+//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. For
+//! the ray V-buffer, only the matching `.normal.dxil` or `.diagnostics.dxil`
+//! variant is loaded; an old unqualified file is ignored. Only
 //! the code is replaced: the translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its
 //! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
@@ -247,7 +249,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        match load(&path) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let Some(suffix) = dxil_suffix(name) else {
+            continue;
+        };
+        match load(&path, suffix) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -318,6 +324,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+fn dxil_suffix(name: &str) -> Option<&'static str> {
+    match name {
+        "6d7fe7745ab9c6d8.compute.normal.dxil" => (!cfg!(feature = "diagnostics")).then_some(".normal.dxil"),
+        "6d7fe7745ab9c6d8.compute.diagnostics.dxil" => cfg!(feature = "diagnostics").then_some(".diagnostics.dxil"),
+        "6d7fe7745ab9c6d8.compute.dxil" => None,
+        _ => Some(".dxil"),
+    }
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -429,9 +444,9 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, suffix: &str) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
+    let Some((hash, stage, kind)) = key(name, suffix) else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );

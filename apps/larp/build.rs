@@ -9,8 +9,8 @@
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
-//! The ray V-buffer replacement is also rebuilt when the diagnostics mode
-//! changes, since both builds publish it under the same file name.
+//! The ray V-buffer replacement has a separate output for each diagnostics
+//! mode so both variants can live next to their shared declaration.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -151,12 +151,9 @@ fn replacements() {
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
-    let counts_mode = out.with_file_name("shader-replace-rt-position-counters.mode");
     let diagnostics = cfg!(feature = "diagnostics");
-    let mode = if diagnostics { "diagnostics" } else { "normal" };
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-changed={}", counts_mode.display());
     println!("cargo:rerun-if-env-changed=DXC");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
@@ -191,24 +188,18 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
         let ray_vbuffer = name == "6d7fe7745ab9c6d8.compute";
-        let mode_matches = !ray_vbuffer || std::fs::read_to_string(&counts_mode).as_deref().ok() == Some(mode);
-        if mode_matches && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        let suffix = match (ray_vbuffer, diagnostics) {
+            (true, true) => ".diagnostics.dxil",
+            (true, false) => ".normal.dxil",
+            (false, _) => ".dxil",
+        };
+        let to = out.join(format!("{name}{suffix}"));
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
         let define = (ray_vbuffer && diagnostics).then_some("LARP_RT_POSITION_COUNTS");
-        let compiled = (|| {
-            if ray_vbuffer {
-                std::fs::write(&counts_mode, "").map_err(|e| format!("{}: {e}", counts_mode.display()))?;
-            }
-            compile(compiler.get_or_insert_with(dxc), path, &to, profile, define)?;
-            if ray_vbuffer {
-                std::fs::write(&counts_mode, mode).map_err(|e| format!("{}: {e}", counts_mode.display()))?;
-            }
-            Ok::<_, String>(())
-        })();
-        if let Err(e) = compiled {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, define) {
             failed.push(e);
         }
     }
