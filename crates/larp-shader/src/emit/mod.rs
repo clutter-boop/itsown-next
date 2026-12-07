@@ -111,6 +111,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+mod shipped;
+pub use shipped::translate as translate_shipped_dxil;
 mod threading;
 pub mod validator;
 mod wave;

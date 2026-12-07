@@ -12642,6 +12642,7 @@ impl Meter {
             crate::pipeline::report_work(interval_frames as f64);
             crate::cardzones::report();
             crate::dxilsurvey::report();
+            crate::dxiltranslate::report();
             let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
             for report in reports {
                 report();

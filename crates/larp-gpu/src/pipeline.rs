@@ -149,7 +149,8 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let shipped = self.stage == "compute" && crate::dxiltranslate::on();
+                let mut done = translate(&self.container, false, shipped.then_some(self.hash.as_str()));
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -282,7 +283,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, None);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -403,7 +404,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool, shipped: Option<&str>) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -412,6 +413,26 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    if let Some(hash) = shipped {
+        let dxil = if crate::shader_replace::has_file(hash, "compute") {
+            Err("program has a configured replacement")
+        } else {
+            larp_shader::emit::translate_shipped_dxil(container, &programs)
+        };
+        match dxil {
+            Ok(host) => {
+                let mut translated = native_half(host, programs);
+                // The DXIL path accepts only kernels that store to a raw
+                // buffer. Even when the console code's write analysis
+                // missed the store, keep the host's copy tracking on.
+                translated.stores = true;
+                crate::dxiltranslate::count(None);
+                tracing::debug!(hash, "shader: translated from shipped DXIL");
+                return Ok(translated);
+            }
+            Err(why) => crate::dxiltranslate::count(Some(why)),
+        }
+    }
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {

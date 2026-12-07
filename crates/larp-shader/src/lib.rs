@@ -4,7 +4,9 @@
 //! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
 //! `XDAT` table before it indexing blobs after it, among them `xbop`
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
-//! console-only intrinsics, so the GFX10 code is translated in general.
+//! console-only intrinsics, so the GFX10 code is translated in general;
+//! a narrow compute subset can instead be translated from its bitcode
+//! ([`emit::translate_shipped_dxil`]).
 
 pub mod bitread;
 pub mod bvh;
@@ -55,6 +57,7 @@ pub enum ShaderError {
 /// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
+        include_str!("bitread.rs"),
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("emit/alike.rs"),
@@ -75,6 +78,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
+        include_str!("emit/shipped.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
