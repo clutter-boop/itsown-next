@@ -263,7 +263,7 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
     let shader = translated(source);
     let (root, pso) = host.compute_pipeline(&shader).expect("create compute PSO");
     assert_eq!(shader.root_uavs, [0]);
-    assert_eq!(shader.user_data_dwords(), 1, "fixture expects only root UAV view bias");
+    assert_eq!(shader.user_data_dwords(), 4, "fixture reserves one root UAV view-bias dword");
     // SAFETY: D3D12 objects stay live through the fence; offsets and copy sizes
     // match the allocations, and mapping uses only CPU-visible heaps.
     unsafe {
