@@ -3799,7 +3799,10 @@ impl State {
         let spans = picks.flatten();
         drop(owned_picks);
         drop(kept);
-        let discovery_us = started.elapsed().as_micros() as u64;
+        let discovery = started.elapsed();
+        #[cfg(test)]
+        crate::warp_submit::note_discovery(discovery, slots.len(), spans.len());
+        let discovery_us = discovery.as_micros() as u64;
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
