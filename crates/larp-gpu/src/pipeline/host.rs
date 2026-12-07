@@ -587,7 +587,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::make::time_translation(|| super::quad_mask_stage(first))?),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -610,8 +610,8 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        if !super::make::time_translation(|| stages.iter().all(|&(s, _, quad)| translation(s, quad).is_some())) {
+            return None;
         }
         let host = host()?;
 
@@ -882,7 +882,7 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match super::make::time_translation(|| larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..]))) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

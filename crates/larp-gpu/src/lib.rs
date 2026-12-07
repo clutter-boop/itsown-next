@@ -178,6 +178,11 @@ pub fn dxil_survey() -> bool {
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
 }
+/// Whether warmup retains live graphics PSOs from previous slow
+/// gameplay demands (on by default), for the startup defaults line.
+pub fn pipeline_retain_slow() -> bool {
+    pipeline::retain_slow()
+}
 /// Whether the periodic memory report gives the private working set and
 /// the streaming arena's share of commit (on by default), for the single
 /// startup line of the defaults in effect.

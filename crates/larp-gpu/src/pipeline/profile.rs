@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::first_use::{AFTER_LIMIT, BEFORE_LIMIT, Key, Profile};
+use larp_pipeline::first_use::{AFTER_LIMIT, BEFORE_LIMIT, Key, Profile, variant_path};
 
 const AFTER_FRAMES: u64 = 600;
 /// Loading and the menu draw tens of times per frame; the first measured
@@ -24,7 +24,7 @@ struct Window {
 }
 
 impl Window {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { phases: AtomicU64::new(u64::MAX), world: AtomicU64::new(u64::MAX) }
     }
 
@@ -38,17 +38,35 @@ impl Window {
         let world = self.world.load(Relaxed);
         world != u64::MAX && frame >= world.saturating_add(AFTER_FRAMES)
     }
+
+    fn in_world(&self, frame: u64) -> bool {
+        let world = self.world.load(Relaxed);
+        world != u64::MAX && frame >= world
+    }
 }
 
 pub(super) struct Hot {
-    pub(super) keys: Vec<Key>,
-    done: HashMap<String, AtomicBool>,
+    pub(super) trace: Vec<Key>,
+    plan: OnceLock<HotPlan>,
     pub(super) ready: AtomicU64,
     pub(super) failed: AtomicU64,
 }
 
+struct HotPlan {
+    keys: Vec<Key>,
+    done: HashMap<String, AtomicBool>,
+    slow_count: usize,
+}
+
 impl Hot {
-    fn new(keys: Vec<Key>) -> Option<Self> {
+    fn new(trace: Vec<Key>) -> Self {
+        Self { trace, plan: OnceLock::new(), ready: AtomicU64::new(0), failed: AtomicU64::new(0) }
+    }
+
+    /// The history feeder resolves learned keys before validating replay.
+    /// Publish one immutable plan for both the workers and the gate, so
+    /// promoted entries are counted and retained just like trace entries.
+    pub(super) fn publish_plan(&self, keys: Vec<Key>, slow_count: usize) -> Option<&[Key]> {
         let done: HashMap<_, _> = keys.iter().map(|key| {
             let host = if key.quad { super::make::quad_key(&key.base) } else { key.base.clone() };
             (host, AtomicBool::new(false))
@@ -56,15 +74,24 @@ impl Hot {
         if done.len() != keys.len() {
             return None;
         }
-        Some(Self { keys, done, ready: AtomicU64::new(0), failed: AtomicU64::new(0) })
+        self.plan.set(HotPlan { keys, done, slow_count }).ok()?;
+        Some(&self.plan.get()?.keys)
+    }
+
+    pub(super) fn selected(&self) -> usize {
+        self.plan.get().map_or(self.trace.len(), |plan| plan.keys.len())
+    }
+
+    pub(super) fn selected_slow(&self) -> usize {
+        self.plan.get().map_or(0, |plan| plan.slow_count)
     }
 
     pub(super) fn contains(&self, key: &str) -> bool {
-        self.done.contains_key(key)
+        self.plan.get().is_some_and(|plan| plan.done.contains_key(key))
     }
 
     pub(super) fn finished(&self, key: &str, ready: bool) {
-        if let Some(done) = self.done.get(key)
+        if let Some(done) = self.plan.get().and_then(|plan| plan.done.get(key))
             && !done.swap(true, Relaxed)
         {
             let count = if ready { &self.ready } else { &self.failed };
@@ -73,7 +100,7 @@ impl Hot {
     }
 
     pub(super) fn remaining(&self) -> u64 {
-        (self.keys.len() as u64).saturating_sub(self.ready.load(Relaxed) + self.failed.load(Relaxed))
+        (self.selected() as u64).saturating_sub(self.ready.load(Relaxed) + self.failed.load(Relaxed))
     }
 }
 
@@ -83,19 +110,21 @@ struct Session {
     full_menu_done: AtomicBool,
     full_render_done: AtomicBool,
     record: Mutex<Profile>,
-    window: Window,
     saved: AtomicBool,
     save_lock: Mutex<()>,
 }
 
 struct Replay {
     path: PathBuf,
-    identity: String,
+    identity: &'static str,
     hot: Option<Hot>,
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 static SHADERS: OnceLock<PathBuf> = OnceLock::new();
+// The full gate can still learn slow waits when hot replay is disabled.
+// Both use the same world marker so they agree on where loading ends.
+static WINDOW: Window = Window::new();
 
 /// Keeps the first-use profile in the already validated shader cache
 /// directory, so clearing the translations also clears the profile.
@@ -124,7 +153,6 @@ pub(super) fn start(build: &str) {
         full_menu_done: AtomicBool::new(false),
         full_render_done: AtomicBool::new(false),
         record: Mutex::new(Profile::default()),
-        window: Window::new(),
         saved: AtomicBool::new(false),
         save_lock: Mutex::new(()),
     });
@@ -139,9 +167,19 @@ pub(super) fn collecting() -> bool {
 /// Likewise, a profile for counted ray sites must not replace the one
 /// for release translations, even though most shaders share entries.
 fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: bool) -> PathBuf {
-    let capture = if capturing { "-pix" } else { "" };
-    let diagnostics = if counted_sites { "-diagnostics" } else { "" };
-    shaders.join(format!("first-use-{build}{capture}{diagnostics}.txt"))
+    variant_path(shaders, &format!("first-use-{build}"), capturing, counted_sites)
+}
+
+/// The first-use trace and slow waits are only meaningful for the same
+/// translation and PSO environment. On diagnostics runs the counted
+/// sites switch also qualifies the per-shader key.
+pub(super) fn cache_identity() -> &'static str {
+    static IDENTITY: OnceLock<String> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
+        let counted_sites = larp_shader::emit::sites::counted();
+        format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host())
+    })
 }
 
 /// The first creation starts the feeder after the host's shader limits
@@ -153,17 +191,12 @@ fn profile_path(shaders: &Path, build: &str, capturing: bool, counted_sites: boo
 pub(super) fn prepare() {
     let (Some(s), Some(shaders), Some(pipelines)) =
         (SESSION.get(), SHADERS.get(), super::blobs::dir()) else { return };
-    let fingerprint = blake3::Hash::from_bytes(*crate::shader_cache::build()).to_hex();
-    // The fingerprint is shared by release and diagnostics. The latter
-    // uses separate translation entries for shaders with counted ray
-    // sites; qualify the warmup proof with the same switch that controls
-    // that per-shader key bit (`emit::differs_by_diagnostics`).
+    let identity = cache_identity();
     let counted_sites = larp_shader::emit::sites::counted();
-    let identity = format!("{fingerprint} {} counted_sites={counted_sites}", super::blobs::warmup_host());
     let path = profile_path(shaders, &s.build, crate::pix::capturing(), counted_sites);
     let hot = if super::created::can_replay(pipelines) {
         std::fs::read_to_string(&path).ok()
-            .and_then(|text| Profile::decode_for_cache(&text, &identity)).and_then(Hot::new)
+            .and_then(|text| Profile::decode_for_cache(&text, identity)).map(Hot::new)
     } else {
         None
     };
@@ -198,26 +231,31 @@ pub(super) fn full_gate_done(menu: bool) {
 }
 
 pub(super) fn phases_done() {
-    if let Some(s) = SESSION.get() {
-        let _ = s.window.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
-    }
+    let _ = WINDOW.phases.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
 }
 
 pub(super) fn note_draw_rate(draws_per_frame: f64) {
-    let Some(s) = SESSION.get() else { return };
+    if !collecting() && !super::retain::on() {
+        return;
+    }
     let frame = crate::frame::current();
-    if s.window.start_world(frame, draws_per_frame) {
-        tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
+    if !WINDOW.in_world(frame) && WINDOW.start_world(frame, draws_per_frame) {
+        super::retain::world_started(frame);
+        if collecting() {
+            tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
+        } else {
+            tracing::info!(frame, draws_per_frame, "pipeline warmup: world-like draws detected");
+        }
     }
 }
 
 pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
     let Some(s) = SESSION.get() else { return };
-    if s.window.complete(frame) {
+    if WINDOW.complete(frame) {
         return;
     }
     let mut record = s.record.lock().unwrap_or_else(|e| e.into_inner());
-    let (keys, limit) = if frame < s.window.phases.load(Relaxed) {
+    let (keys, limit) = if frame < WINDOW.phases.load(Relaxed) {
         (&mut record.before, BEFORE_LIMIT)
     } else {
         (&mut record.after, AFTER_LIMIT)
@@ -229,7 +267,7 @@ pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
 
 pub(super) fn waiting() -> bool {
     SESSION.get().is_some_and(|s| {
-        !s.saved.load(Relaxed) && s.window.complete(crate::frame::current()) && s.cache.get().is_some()
+        !s.saved.load(Relaxed) && WINDOW.complete(crate::frame::current()) && s.cache.get().is_some()
             && (super::make::hot_replayable() == Some(true)
                 || (s.full_menu_done.load(Relaxed) && s.full_render_done.load(Relaxed)))
     })
@@ -261,6 +299,20 @@ fn loading_frames_do_not_expire_the_world_sample() {
     assert!(window.complete(1_601));
 }
 
+#[cfg(test)]
+#[test]
+fn world_marker_starts_at_the_first_qualifying_sample() {
+    let window = Window::new();
+    assert!(!window.start_world(10, 2_000.0));
+    window.phases.store(20, Relaxed);
+    assert!(!window.start_world(30, 999.0));
+    assert!(!window.in_world(30));
+    assert!(window.start_world(40, 1_000.0));
+    assert!(!window.in_world(39));
+    assert!(window.in_world(40));
+    assert!(window.in_world(1_000));
+}
+
 /// Save only a complete sample, and only after the creation list is saved.
 /// A launch that never enters the world must not overwrite a usable trace
 /// with its menu, nor should an interrupted write leave a partial hot set.
@@ -281,7 +333,7 @@ pub(super) fn save() {
             s.saved.store(true, Relaxed);
             return;
         }
-        (record.encode_for_cache(&cache.identity), record.before.len(), record.after.len())
+        (record.encode_for_cache(cache.identity), record.before.len(), record.after.len())
     };
     let temp = cache.path.with_extension("tmp");
     match std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, &cache.path)) {
