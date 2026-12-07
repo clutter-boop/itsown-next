@@ -854,7 +854,14 @@ impl HostPipeline {
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = blob_name.map_or_else(
-                || super::blobs::name("mesh triangles", &root_blob, &[first_bytes, pixel_bytes], &state),
+                || {
+                    super::blobs::name(
+                        "mesh triangles",
+                        &root_blob,
+                        &[first_bytes, pixel_bytes],
+                        &state,
+                    )
+                },
                 str::to_owned,
             );
             // Before the host compiles it: a crash in the driver's compiler
