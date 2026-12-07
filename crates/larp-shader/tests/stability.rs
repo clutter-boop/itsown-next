@@ -68,3 +68,19 @@ fn translates_control_flow_and_aliasing_memory() {
         assert!(shader.user_data_dwords() > 0);
     }
 }
+
+#[test]
+fn translates_large_material_programs() {
+    for (fixture, stage) in [
+        (common::material_tile(1), HwStage::Cs),
+        (common::material_mesh(1), HwStage::Ms),
+        (common::material_pixel(1), HwStage::Ps),
+    ] {
+        let container = Container::parse(&fixture).unwrap();
+        let programs = larp_shader::native_programs(container.part(FourCC::DXIL).unwrap().data).unwrap();
+        let code = larp_shader::gfx10::decode(&programs[0].code).unwrap();
+        assert!(code.len() >= 350, "{stage:?}: {} native instructions", code.len());
+        assert_eq!(code.iter().filter(|op| op.name() == Some("buffer_load_format_x")).count(), 32);
+        assert_eq!(emit::translate(&fixture).unwrap_or_else(|e| panic!("{stage:?}: {e}")).stage, stage);
+    }
+}

@@ -63,6 +63,9 @@ jobs:
       - name: Shader codegen performance tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test perf_codegen -- --nocapture
 
+      - name: Provision current WARP and D3D12 debug layers
+        run: ./tools/install-test-warp.ps1
+
       - name: WARP shader stability tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_stability -- --nocapture
 
