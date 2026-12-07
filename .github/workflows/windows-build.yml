@@ -60,5 +60,11 @@ jobs:
       - name: Performance summary tests
         run: python -B -m unittest discover -s tools
 
+      - name: Shader codegen performance tests
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test perf_codegen -- --nocapture
+
       - name: WARP shader stability tests
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_stability -- --nocapture
+
+      - name: WARP shader performance tests
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_perf -- --nocapture

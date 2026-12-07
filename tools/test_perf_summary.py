@@ -1,5 +1,9 @@
 """Run with python3 -B -m unittest discover -s tools."""
 
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from perf_summary import MISSING, summarize
@@ -155,6 +159,76 @@ class PerfSummaryTests(unittest.TestCase):
         ])
         self.assertEqual(rows["Windows with gap >100 ms"], "0 of 1 (0.0%)")
         self.assertEqual(rows["Single-interval stalls (>100 ms)"], "1 of 1; worst ~8.00 s (from meter ms/frame)")
+
+
+class PerfCheckTests(unittest.TestCase):
+    def run_check(self, baseline, candidate, *options):
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "before.log"
+            after = Path(directory) / "after.log"
+            before.write_text(baseline, encoding="utf-8")
+            after.write_text(candidate, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).with_name("perf_summary.py")),
+                 str(after), "--check", "--baseline", str(before), *options],
+                capture_output=True, text=True, check=False,
+            )
+
+    @staticmethod
+    def log(frames=100, p50=20, p95=25, p99=40):
+        return "".join(
+            f"2026-12-06T17:02:{second:02d}.000000Z INFO larp_gpu::host: "
+            f"times between presents over {frames} frames: shortest 10 ms, median {p50}, "
+            f"95th percentile {p95}, 99th {p99}, longest 80;\n"
+            for second in (10, 12)
+        )
+
+    def test_regressions_fail_above_threshold_but_not_at_threshold(self):
+        baseline = self.log()
+        boundary = self.run_check(baseline, self.log(frames=95, p50=21))
+        self.assertEqual(boundary.returncode, 0, boundary.stderr)
+        candidate = self.log(frames=90, p50=22, p95=28, p99=45)
+        failed = self.run_check(baseline, candidate)
+        self.assertEqual(failed.returncode, 1)
+        for metric in ("Average FPS", "Present gap p50", "Present gap p95", "1% low FPS proxy"):
+            self.assertIn(metric, failed.stderr)
+        allowed = self.run_check(baseline, candidate, "--max-regression-pct", "15")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("| Metric | Baseline | Current |", allowed.stdout)
+
+    def test_candidate_device_error_fails_even_with_no_metric_regression(self):
+        baseline = self.log()
+        for marker in (
+            "DXGI_ERROR_DEVICE_HUNG", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_RESET",
+            "0x887a0006", "0x887A0005", "0x887a0007",
+        ):
+            with self.subTest(marker=marker):
+                result = self.run_check(baseline, baseline + f"ERROR: {marker}\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(marker.upper(), result.stderr)
+
+    def test_removal_context_report_fails_without_dxgi_code(self):
+        baseline = self.log()
+        result = self.run_check(
+            baseline,
+            baseline + "\x1b[31m2026-12-06T17:02:13.000000Z ERROR larp_gpu::host:\x1b[0m "
+            "device removal: the submitting thread was idle; the last 0 things done, newest last:\n",
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("candidate GPU errors: DEVICE REMOVAL:", result.stderr)
+
+    def test_check_does_not_treat_missing_telemetry_as_a_pass(self):
+        result = self.run_check(self.log(), "empty capture")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("missing from candidate", result.stderr)
+        result = self.run_check("empty baseline", self.log())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no comparable performance metrics", result.stderr)
+
+    def test_check_rejects_non_finite_threshold(self):
+        result = self.run_check(self.log(), self.log(), "--max-regression-pct", "nan")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must be finite and non-negative", result.stderr)
 
 
 if __name__ == "__main__":
