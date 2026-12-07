@@ -102,3 +102,7 @@ jobs:
       - name: Replay private shader corpus on WARP
         if: ${{ !cancelled() && env.LARP_SHADER_CORPUS_DIR != '' }}
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
+
+      - name: WARP layer submission stress (threaded and inline)
+        timeout-minutes: 10
+        run: ./tools/warp-submit.ps1
