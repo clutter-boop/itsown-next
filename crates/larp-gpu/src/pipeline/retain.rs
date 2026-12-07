@@ -10,7 +10,13 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use larp_pipeline::first_use::{Slow, variant_path};
+use larp_pipeline::first_use::{Slow, SlowEntry, variant_path};
+
+struct Observed {
+    slow: Slow,
+    entry: SlowEntry,
+    dirty: bool,
+}
 
 struct History {
     path: PathBuf,
@@ -18,7 +24,7 @@ struct History {
     /// Immutable during a run; only the existing writer publishes new
     /// observations for the following launch.
     selected: Slow,
-    observed: Mutex<(Slow, bool)>,
+    observed: Mutex<Observed>,
     writer: Mutex<()>,
 }
 
@@ -46,24 +52,33 @@ pub(super) fn load() {
     }).ok().filter(|&len| len <= max_bytes)
         .and_then(|_| Slow::decode_for_cache(&text, identity)).unwrap_or_default();
     tracing::info!(selected = slow.len(), "pipeline warmup: loaded slow graphics history");
-    let _ = HISTORY.set(History { path, identity, selected: slow.clone(), observed: Mutex::new((slow, false)), writer: Mutex::new(()) });
+    let selected = slow.clone();
+    let observed = Mutex::new(Observed { slow, entry: SlowEntry::default(), dirty: false });
+    let _ = HISTORY.set(History { path, identity, selected, observed, writer: Mutex::new(()) });
 }
 
 pub(super) fn selected() -> Option<&'static Slow> {
     HISTORY.get().map(|history| &history.selected).filter(|slow| !slow.is_empty())
 }
 
-pub(super) fn note(key: &str, us: u64) {
+pub(super) fn note(frame: u64, key: &str, us: u64) {
     if let Some(history) = HISTORY.get() {
         let mut observed = history.observed.lock().unwrap_or_else(|e| e.into_inner());
-        if observed.0.record(key, us) {
-            observed.1 = true;
-        }
+        let Observed { slow, entry, dirty } = &mut *observed;
+        *dirty |= entry.note(slow, frame, key, us);
+    }
+}
+
+pub(super) fn world_started(frame: u64) {
+    if let Some(history) = HISTORY.get() {
+        let mut observed = history.observed.lock().unwrap_or_else(|e| e.into_inner());
+        let Observed { slow, entry, dirty } = &mut *observed;
+        *dirty |= entry.world_started(slow, frame);
     }
 }
 
 pub(super) fn waiting() -> bool {
-    HISTORY.get().is_some_and(|history| history.observed.lock().unwrap_or_else(|e| e.into_inner()).1)
+    HISTORY.get().is_some_and(|history| history.observed.lock().unwrap_or_else(|e| e.into_inner()).dirty)
 }
 
 /// The creation writer saves the records and quad keys before this list.
@@ -74,17 +89,17 @@ pub(super) fn save() {
     let _writer = history.writer.lock().unwrap_or_else(|e| e.into_inner());
     let text = {
         let mut observed = history.observed.lock().unwrap_or_else(|e| e.into_inner());
-        if !std::mem::take(&mut observed.1) {
+        if !std::mem::take(&mut observed.dirty) {
             return;
         }
-        observed.0.encode_for_cache(history.identity)
+        observed.slow.encode_for_cache(history.identity)
     };
     let temp = history.path.with_extension("tmp");
     let result = std::fs::create_dir_all(history.path.parent().unwrap())
         .and_then(|()| std::fs::write(&temp, text))
         .and_then(|()| std::fs::rename(&temp, &history.path));
     if let Err(error) = result {
-        history.observed.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        history.observed.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
         tracing::warn!(%error, "pipeline warmup: slow graphics history not saved");
     }
 }

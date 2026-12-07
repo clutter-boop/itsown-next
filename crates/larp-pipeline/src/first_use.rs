@@ -2,7 +2,7 @@
 //! menu and entry sample can replace a prior whole sample; corruption or
 //! truncation must never turn an old full warmup into an empty hot gate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -93,6 +93,44 @@ impl Slow {
             let _ = writeln!(text, "{key} {us}");
         }
         text
+    }
+}
+
+/// The draw-rate meter sees world-like work only after a present, when
+/// the next origin may already have handed out a frame token. Keep two
+/// adjacent frames of candidates until the marker settles which to learn.
+#[derive(Default)]
+pub struct SlowEntry {
+    pending: BTreeMap<u64, Slow>,
+    world_from: Option<u64>,
+}
+
+impl SlowEntry {
+    pub fn note(&mut self, history: &mut Slow, frame: u64, key: &str, us: u64) -> bool {
+        if let Some(first) = self.world_from {
+            return frame >= first && history.record(key, us);
+        }
+        let latest = self.pending.last_key_value().map_or(frame, |(&last, _)| last.max(frame));
+        let first = latest.saturating_sub(1);
+        self.pending.retain(|&candidate, _| candidate >= first);
+        if frame >= first {
+            self.pending.entry(frame).or_default().record(key, us);
+        }
+        false
+    }
+
+    pub fn world_started(&mut self, history: &mut Slow, frame: u64) -> bool {
+        let first = frame.saturating_sub(1);
+        self.world_from = Some(first);
+        let mut changed = false;
+        for (candidate, slow) in std::mem::take(&mut self.pending) {
+            if candidate >= first {
+                for (key, us) in slow.0 {
+                    changed |= history.record(&key, us);
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -244,6 +282,25 @@ mod tests {
         assert_eq!(decoded.0, slow.0);
         assert_eq!(decoded.keys().count(), Slow::LIMIT);
         assert!(!decoded.0.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn slow_entry_keeps_the_marker_frame_and_preceding_frame_but_not_earlier_loading() {
+        let mut history = Slow::default();
+        let mut entry = SlowEntry::default();
+        assert!(!entry.note(&mut history, 37, "loading", 900_000));
+        assert!(!entry.note(&mut history, 40, "entry", 30_000));
+        assert!(!entry.note(&mut history, 39, "previous", 20_000));
+        assert!(!entry.note(&mut history, 38, "late loading", 800_000));
+        assert!(history.is_empty());
+
+        assert!(entry.world_started(&mut history, 40));
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.cost("entry"), Some(30_000));
+        assert_eq!(history.cost("previous"), Some(20_000));
+        assert!(!entry.note(&mut history, 38, "late loading", 800_000));
+        assert!(entry.note(&mut history, 39, "late previous", 21_000));
+        assert!(entry.note(&mut history, 41, "play", 22_000));
     }
 
     #[test]

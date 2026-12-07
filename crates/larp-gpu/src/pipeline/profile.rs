@@ -239,17 +239,14 @@ pub(super) fn note_draw_rate(draws_per_frame: f64) {
         return;
     }
     let frame = crate::frame::current();
-    if WINDOW.start_world(frame, draws_per_frame) {
+    if !WINDOW.in_world(frame) && WINDOW.start_world(frame, draws_per_frame) {
+        super::retain::world_started(frame);
         if collecting() {
             tracing::info!(frame, draws_per_frame, sample_frames = AFTER_FRAMES, "pipeline warmup: early-world sampling window started");
         } else {
             tracing::info!(frame, draws_per_frame, "pipeline warmup: world-like draws detected");
         }
     }
-}
-
-pub(super) fn in_world(frame: u64) -> bool {
-    WINDOW.in_world(frame)
 }
 
 pub(super) fn first_ask(base: &str, quad: bool, frame: u64) {
@@ -304,7 +301,7 @@ fn loading_frames_do_not_expire_the_world_sample() {
 
 #[cfg(test)]
 #[test]
-fn slow_waits_enter_the_history_only_at_or_after_the_world_marker() {
+fn world_marker_starts_at_the_first_qualifying_sample() {
     let window = Window::new();
     assert!(!window.start_world(10, 2_000.0));
     window.phases.store(20, Relaxed);
