@@ -178,6 +178,12 @@ pub fn dxil_survey() -> bool {
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
 }
+/// Whether the periodic memory report gives the private working set and
+/// the streaming arena's share of commit (on by default), for the single
+/// startup line of the defaults in effect.
+pub fn commit_census() -> bool {
+    host::commit_census()
+}
 /// [`larp_shader::skip_heap_shift`], for the same line.
 pub fn skip_heap_shift() -> bool {
     larp_shader::skip_heap_shift()

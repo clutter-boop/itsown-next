@@ -31,6 +31,23 @@ class PerfSummaryTests(unittest.TestCase):
         self.assertIn("peak 900/1,000 MB (90.0%)", rows["Card memory / budget"])
         self.assertEqual(rows["Slow calls >=100 ms"], MISSING)
 
+    def test_commit_census_is_a_companion_to_the_existing_memory_sample(self):
+        memory = (
+            "memory: this process: 25000 MB committed (private), 16000 MB of it in physical memory, peak 25500 MB; "
+            "the PC: 600 MB free of 32000 MB, 40000 MB committed of a limit of 41000 MB; "
+            "the card, for this process: 900 MB in use of a budget of 1000 MB"
+        )
+        census = (
+            "memory commit census: private commit 25000 MiB, total working set 16000 MiB, private working set unknown; "
+            "streaming arena: 8192 MiB reserved, 2048 MiB process-private commit (allocator-accounted), "
+            "1024 MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable)"
+        )
+        defaults = "defaults: the memory commit census on (LARP_COMMIT_CENSUS=0)"
+        rows = summarize([defaults, memory, census])
+        self.assertEqual(rows, summarize([defaults, memory]))
+        self.assertIn("LARP_COMMIT_CENSUS: on", rows["Defaults"])
+        self.assertIn("peak 40,000/41,000 MB", rows["System commit / limit"])
+
     def test_current_telemetry(self):
         rows = summarize([
             "defaults: the submission thread on (LARP_SUBMIT_THREAD=0 turns it off), "

@@ -499,14 +499,22 @@ fn log_memory() {
         return;
     }
     let mb = |bytes: u64| bytes >> 20;
-    let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: our own process and a sized structure.
-    let process = (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) } != 0).then(|| {
+    let census = commit_census();
+    let extended = if census { private_working_set_counters() } else { None };
+    let counts = if let Some(p) = extended {
+        Some((p.PagefileUsage, p.WorkingSetSize, p.PeakPagefileUsage))
+    } else {
+        let mut p = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) } != 0)
+            .then_some((p.PagefileUsage, p.WorkingSetSize, p.PeakPagefileUsage))
+    };
+    let process = counts.map(|(commit, working_set, peak)| {
         format!(
             "{} MB committed (private), {} MB of it in physical memory, peak {} MB",
-            mb(p.PagefileUsage as u64),
-            mb(p.WorkingSetSize as u64),
-            mb(p.PeakPagefileUsage as u64)
+            mb(commit as u64),
+            mb(working_set as u64),
+            mb(peak as u64)
         )
     });
     let pc = pc_memory().map(|pc| {
@@ -527,6 +535,50 @@ fn log_memory() {
         process.unwrap_or_else(none),
         pc.unwrap_or_else(none),
         card.unwrap_or_else(none)
+    );
+    if census {
+        log_commit_census(
+            counts.map(|(commit, working_set, _)| (commit as u64, working_set as u64)),
+            extended.map(|p| p.PrivateWorkingSetSize as u64),
+        );
+    }
+}
+
+pub(super) fn commit_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMMIT_CENSUS").as_deref() != Ok("0"))
+}
+
+/// The companion to the process and system totals, taken on the same
+/// sweep. Total working set includes shared pages and so cannot be
+/// subtracted from private commit to tell what is not resident. The private
+/// working set is the resident part; the rest of private commit need not
+/// have been paged out (it may never have been touched). The arena's commit
+/// is part of the process's private total, not another charge to add to it.
+/// The arena and discard counts are read as they stand, without taking the
+/// pager's lock or looking at any of its pages.
+fn log_commit_census(process: Option<(u64, u64)>, private_working_set: Option<u64>) {
+    struct Mib(Option<u64>);
+    impl std::fmt::Display for Mib {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.0 {
+                Some(bytes) => write!(f, "{} MiB", bytes >> 20),
+                None => f.write_str("unknown"),
+            }
+        }
+    }
+    let (reserved, committed) = crate::pager::commit_census();
+    let discarded = crate::streamed::discarded_or_reset_bytes();
+    tracing::info!(
+        "memory commit census: private commit {}, total working set {}, private working set {}; \
+         streaming arena: {} MiB reserved, {} MiB process-private commit (allocator-accounted), \
+         {} MiB discarded/reset since the start (cumulative, left committed at discard/reset, not live reclaimable)",
+        Mib(process.map(|(commit, _)| commit)),
+        Mib(process.map(|(_, working_set)| working_set)),
+        Mib(private_working_set),
+        reserved >> 20,
+        committed >> 20,
+        discarded >> 20,
     );
 }
 
@@ -1318,33 +1370,33 @@ pub(crate) fn private_bytes() -> u64 {
 pub(crate) fn private_resident() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    /// `PROCESS_MEMORY_COUNTERS_EX2`: `cb`, the page faults, six sizes
-    /// (the working set's and the quotas'), `PagefileUsage`, its peak and
-    /// `PrivateUsage`, `PrivateWorkingSetSize`, `SharedCommitUsage`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct Counters {
-        cb: u32,
-        _page_faults: u32,
-        _before: [usize; 6],
-        pagefile: usize,
-        _between: [usize; 2],
-        private_working_set: usize,
-        _shared_commit: u64,
+    if let Some(c) = private_working_set_counters()
+        && c.PrivateWorkingSetSize != 0
+    {
+        return c.PrivateWorkingSetSize as u64;
     }
-    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
-    // SAFETY: our own process; the structure begins as the short form does
-    // and `cb` says its whole size, which is what the call may fill.
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PagefileUsage as u64
+}
+
+/// Asks for the private working set with the other process counts in the
+/// same call. Older systems and compatibility layers may accept the
+/// longer buffer but only fill a shorter form; an untouched field is not
+/// a zero working set. Never substitute the private commit for this field.
+fn private_working_set_counters() -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        PrivateWorkingSetSize: usize::MAX,
+        ..Default::default()
+    };
+    // SAFETY: our own process, with a buffer whose first fields are those
+    // of the short form and whose size is passed to the call.
     let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) } != 0;
-    if filled && c.private_working_set != 0 {
-        return c.private_working_set as u64;
-    }
-    // The short form, which every system fills.
-    c = Counters { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: as above; the short form is the structure's beginning, up
-    // to the peak of `PagefileUsage`.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
-    c.pagefile as u64
+    (filled && c.PrivateWorkingSetSize != usize::MAX).then_some(c)
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
