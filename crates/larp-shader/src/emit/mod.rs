@@ -220,30 +220,6 @@ pub(crate) fn fold_clamps() -> bool {
     })
 }
 
-/// Whether `bitcode::opt` hoists loop-invariant pure and fixed-read
-/// instructions into dedicated loop preheaders (off by default).
-///
-/// Three device hangs stopped at mesh work with LICM active; two stopped
-/// at the same mesh/pixel pair, which completed in pre-LICM card timings.
-/// Leave it off while the cause is unknown; `LARP_SHADER_LICM=1` is for
-/// comparing with the hoisting pass enabled.
-pub(crate) fn shader_licm() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_shader_licm(std::env::var("LARP_SHADER_LICM").ok().as_deref()))
-}
-
-fn parse_shader_licm(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-#[cfg(test)]
-#[test]
-fn licm_requires_explicit_opt_in() {
-    for value in [None, Some(""), Some("0"), Some("true"), Some(" 1 ")] {
-        assert!(!parse_shader_licm(value), "{value:?}");
-    }
-    assert!(parse_shader_licm(Some("1")));
-}
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
