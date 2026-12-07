@@ -36,7 +36,15 @@ Stage-Package 'microsoft.direct3d.warp' '1.0.23' 'WARP' @('d3d10warp.dll')
 Stage-Package 'microsoft.direct3d.d3d12' '1.621.0' 'D3D12' @('D3D12Core.dll', 'd3d12SDKLayers.dll')
 $repeats = 8
 for ($attempt = 1; $attempt -le $repeats; $attempt++) {
-    Write-Host "WARP submission stress run $attempt/$repeats"
-    & (Join-Path $stage 'warp-submit.exe') --ignored --exact warp_submit::submission_paths --nocapture
-    if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed on attempt $attempt" }
+    $variants = if ($attempt % 2 -eq 1) { @('off', 'on') } else { @('on', 'off') }
+    foreach ($variant in $variants) {
+        if ($variant -eq 'off') {
+            $env:LARP_REUSE_DEFERRED_LOCKS = '0'
+        } else {
+            Remove-Item Env:LARP_REUSE_DEFERRED_LOCKS -ErrorAction SilentlyContinue
+        }
+        Write-Host "Deferred-lock A/B $variant, attempt $attempt/$repeats"
+        & (Join-Path $stage 'warp-submit.exe') --ignored --exact warp_submit::submission_paths --nocapture
+        if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed: $variant on attempt $attempt" }
+    }
 }
