@@ -5,10 +5,36 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const HEADER: &str = "VICPSOUSE1";
 pub const BEFORE_LIMIT: usize = 512;
 pub const AFTER_LIMIT: usize = 2048;
+
+/// On a capped launch, spend some of the otherwise idle time before the
+/// render-phase gate finishing the same hot set. Leave worker capacity for
+/// real requests and bound the work even if the title stays at its menu.
+pub struct HotTail {
+    deadline: Instant,
+    workers: u64,
+}
+
+impl HotTail {
+    pub fn new(began: Instant, workers: u64) -> Self {
+        Self {
+            deadline: began + Duration::from_secs(30),
+            workers: workers.saturating_sub(1).min(4),
+        }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline
+    }
+
+    pub fn can_claim(&self, now: Instant, speculative_busy: u64) -> bool {
+        !self.expired(now) && speculative_busy < self.workers
+    }
+}
 
 /// Keep PIX and counted-ray runs from overwriting another variant's
 /// warmup data, even though their identities would reject it on load.
@@ -252,6 +278,18 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_tail_reserves_workers_and_expires_at_its_deadline() {
+        let began = Instant::now();
+        let tail = HotTail::new(began, 12);
+        assert!(!tail.can_claim(began, 12));
+        assert!(!tail.can_claim(began, 4));
+        assert!(tail.can_claim(began, 3));
+        assert!(tail.can_claim(began + Duration::from_secs(29), 0));
+        assert!(!tail.can_claim(began + Duration::from_secs(30), 0));
+        assert!(!HotTail::new(began, 2).can_claim(began, 1));
+    }
 
     #[test]
     fn slow_history_paths_and_temporary_files_are_separate_per_variant() {
