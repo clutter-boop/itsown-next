@@ -57,6 +57,7 @@ In PowerShell, from the repo:
 $env:LARP_SHADER_CORPUS_DIR = "$env:LOCALAPPDATA\larp\shader-corpus"
 $env:LARP_SHADER_CORPUS_OUT = Join-Path $env:LARP_SHADER_CORPUS_DIR "baseline.json"
 cargo test --release --locked -p larp-shader --test corpus_replay -- --exact corpus_replay --nocapture
+./tools/install-test-warp.ps1
 cargo test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
 ```
 
@@ -67,8 +68,8 @@ bytes, or instruction records fail the comparison. Translation failures
 fail even without a baseline. The JSON is deterministic: wall-clock
 latencies are printed, not persisted or used to gate.
 
-The first command also runs on Linux with the equivalent environment
-variables. The second needs Windows, WARP mesh support for mesh cases, and
+The portable replay also runs on Linux with the equivalent environment
+variables. The WARP replay needs Windows, the provisioned WARP runtime, and
 the SDK's DXIL validator. It validates DXIL and creates PSOs using the
 shader-derived test state, not the game's full pipeline state, draw
 commands, inputs, or bindings. A pass does not reproduce or rule out a
