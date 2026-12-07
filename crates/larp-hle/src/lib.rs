@@ -60,7 +60,7 @@ pub fn report_defaults() {
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
          the memory commit census {} (LARP_COMMIT_CENSUS=0), adjacent duplicate host global barriers skipped {} \
-         (LARP_DEDUP_GLOBAL_BARRIERS=0)",
+         (LARP_DEDUP_GLOBAL_BARRIERS=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
         state(larp_gpu::submission_thread()),
         state(larp_gpu::heap_pass_submit()),
         state(larp_gpu::upload_heap()),
@@ -80,6 +80,7 @@ pub fn report_defaults() {
         state(larp_gpu::pipeline_retain_slow()),
         state(larp_gpu::commit_census()),
         state(larp_gpu::dedup_global_barriers()),
+        state(larp_gpu::alias_share_enabled()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;
