@@ -22,11 +22,6 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 120
-    env:
-      # Keep the package selection identical so portable replay reuses the same Cargo artifacts.
-      RUST_TEST_PACKAGES: >-
-        -p larp-shader -p larp-core -p larp-pe -p larp-formats
-        -p larp-pipeline -p larp-game -p larp-gpu -p larp-hle
     steps:
       # A plain clone of the branch being built: the repository uses SHA-256
       # object names, which actions/checkout cannot fetch ("couldn't find
@@ -43,36 +38,46 @@ jobs:
           git log -1 --oneline
 
       - name: Rust (stable, as the launcher installs it)
-        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+        id: rust
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = rustc +stable-x86_64-pc-windows-msvc --version
+          "version=$(($version -split ' ')[1])" >> $env:GITHUB_OUTPUT
 
-      - name: Cache cargo downloads and build output
-        uses: actions/cache@v4
+      - name: Restore Cargo downloads and build output
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-stable-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: windows-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
+            windows-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}-
+            windows-cargo-${{ steps.rust.outputs.version }}-
             windows-stable-${{ hashFiles('Cargo.lock') }}-
-            windows-stable-
+
+      - name: Restore pinned WARP and Agility DLLs
+        id: warp-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/test-warp-packages
+          key: windows-warp-x64-${{ hashFiles('tools/test-warp-packages.json') }}
 
       - name: Build (release, whole workspace)
-        run: cargo +stable-x86_64-pc-windows-msvc build --release --workspace
+        run: cargo +stable-x86_64-pc-windows-msvc build --release --locked --workspace
 
       - name: Check the diagnostics build
         run: cargo +stable-x86_64-pc-windows-msvc check -p larp --features diagnostics
 
-      - name: Rust tests (including shader codegen budgets and portable corpus self-test)
-        run: |
-          $packages = $env:RUST_TEST_PACKAGES.Split(' ')
-          cargo +stable-x86_64-pc-windows-msvc test --release --locked @packages -- --show-output
-
-      - name: Performance summary tests
-        run: python -B -m unittest discover -s tools
+      # Match the launcher build's workspace features so tests reuse its libraries.
+      - name: Compile release test executables
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked --workspace --no-run
 
       - name: Provision current WARP and D3D12 debug layers
-        run: ./tools/install-test-warp.ps1 -Toolchain stable-x86_64-pc-windows-msvc
+        run: ./tools/install-test-warp.ps1 -Toolchain stable-x86_64-pc-windows-msvc -Workspace -PackageCache (Join-Path $env:RUNNER_TEMP test-warp-packages)
 
       # Agility's matching layers still need the system Graphics Tools capability.
       # If this image cannot install it, the WARP tests log the unavailable layer
@@ -82,14 +87,11 @@ jobs:
         continue-on-error: true
         run: Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' -ErrorAction Stop
 
-      - name: WARP shader stability tests
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_stability -- --nocapture
+      - name: Rust tests (workspace, shader codegen budgets, WARP and corpus self-tests)
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked --workspace -- --show-output
 
-      - name: WARP shader performance tests
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_perf -- --nocapture
-
-      - name: WARP shader corpus replay self-test
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay_self_test --nocapture
+      - name: Performance summary tests
+        run: python -B -m unittest discover -s tools
 
       - name: Prepare private shader corpus
         shell: bash
@@ -102,10 +104,25 @@ jobs:
 
       - name: Replay private shader corpus
         if: env.LARP_SHADER_CORPUS_DIR != ''
-        run: |
-          $packages = $env:RUST_TEST_PACKAGES.Split(' ')
-          cargo +stable-x86_64-pc-windows-msvc test --release --locked @packages --test corpus_replay -- --exact corpus_replay --nocapture
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked --workspace --test corpus_replay -- --exact corpus_replay --nocapture
 
       - name: Replay private shader corpus on WARP
         if: ${{ !cancelled() && env.LARP_SHADER_CORPUS_DIR != '' }}
-        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --features host --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
+        run: cargo +stable-x86_64-pc-windows-msvc test --release --locked --workspace --test warp_corpus_replay -- --exact warp_corpus_replay --nocapture
+
+      - name: Save Cargo downloads and build output on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Save pinned WARP and Agility DLLs on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.warp-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/test-warp-packages
+          key: ${{ steps.warp-cache.outputs.cache-primary-key }}
