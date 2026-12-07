@@ -95,7 +95,7 @@ pub fn container(stage: HwStage, code: &[u8], uav: bool) -> Vec<u8> {
     dxil.extend_from_slice(packed);
     let mut parts = vec![(*b"DXIL", dxil)];
     match stage {
-        HwStage::Ms => parts.push((*b"OSG1", signature(b"SV_Position", 0, 0))),
+        HwStage::Ms => parts.push((*b"OSG1", signature(b"SV_Position", 1, 0))),
         HwStage::Ps => parts.push((*b"OSG1", signature(b"SV_Target", 64, 0))),
         _ => {}
     }

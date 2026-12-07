@@ -19,6 +19,11 @@ fn translates_synthetic_compute_mesh_and_pixel() {
         assert_eq!(program.kind, kind);
         if stage == HwStage::Cs {
             assert_eq!(shader.root_uavs, [0]);
+        } else if stage == HwStage::Ms {
+            let outputs = output.part(FourCC::OSG1).unwrap().data;
+            // The position row is a system value, with all four components written.
+            assert_eq!(u32::from_le_bytes(outputs[20..24].try_into().unwrap()), 1);
+            assert_eq!(&outputs[32..34], &[0xf, 0]);
         } else {
             assert!(output.part(FourCC::OSG1).is_some());
         }
