@@ -37,7 +37,7 @@ Stage-Package 'microsoft.direct3d.d3d12' '1.621.0' 'D3D12' @('D3D12Core.dll', 'd
 # Each pass exercises both threaded and inline submission.
 $repeats = 30
 for ($attempt = 1; $attempt -le $repeats; $attempt++) {
-    Write-Host "WARP submission stress run $attempt/$repeats"
+    Write-Host "WARP submission stress run $attempt/$repeats (threaded and inline)"
     & (Join-Path $stage 'warp-submit.exe') --ignored --exact warp_submit::submission_paths --nocapture
     if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed on attempt $attempt" }
 }
