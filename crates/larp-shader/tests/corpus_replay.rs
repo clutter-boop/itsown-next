@@ -7,6 +7,7 @@ mod corpus;
 mod timing;
 
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -170,7 +171,7 @@ fn compare(current: &Summary, baseline: &Summary) -> Vec<String> {
 
 fn replay(root: &Path, output: Option<&Path>, baseline: Option<&Path>) -> Result<(), String> {
     let files = corpus::files(root).map_err(|err| format!("read corpus: {err}"))?;
-    if files.is_empty() {
+    if files.is_empty() && baseline.is_none() {
         println!("shader corpus replay skipped: no .cdxil files");
         return Ok(());
     }
@@ -194,10 +195,19 @@ fn replay(root: &Path, output: Option<&Path>, baseline: Option<&Path>) -> Result
     }).collect();
     if let Some(previous) = previous {
         failures.extend(compare(&summary, &previous));
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
     }
     if let Some(path) = output {
         let json = serde_json::to_string_pretty(&summary).map_err(|err| err.to_string())?;
-        std::fs::write(path, format!("{json}\n")).map_err(|err| format!("write corpus summary: {err}"))?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("replace corpus summary: {err}")),
+        }
+        std::fs::File::create_new(path).and_then(|mut file| writeln!(file, "{json}"))
+            .map_err(|err| format!("write corpus summary: {err}"))?;
     }
     if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
 }
@@ -231,14 +241,35 @@ fn corpus_replay_self_test() {
     replay(root, Some(&out), Some(&base)).unwrap();
     assert!(replay(root, Some(&base), Some(&base)).unwrap_err().contains("overwrite the baseline"));
     assert_eq!(std::fs::read(&base).unwrap(), std::fs::read(&out).unwrap());
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let empty_out = empty.join("out.json");
+    let failure = replay(&empty, Some(&empty_out), Some(&base)).unwrap_err();
+    assert!(failure.contains("missing baseline shader \"nested/rtz.cdxil\""));
+    assert!(!empty_out.exists());
+
     let mut baseline: Summary = serde_json::from_slice(&std::fs::read(&base).unwrap()).unwrap();
     assert_eq!(baseline.shaders.len(), 5);
+    let compact = serde_json::to_vec(&baseline).unwrap();
+    std::fs::write(&base, &compact).unwrap();
+    let linked = root.join("linked.json");
+    std::fs::hard_link(&base, &linked).unwrap();
+    replay(root, Some(&linked), Some(&base)).unwrap();
+    assert_eq!(std::fs::read(&base).unwrap(), compact);
+    assert_eq!(std::fs::read(&linked).unwrap(), std::fs::read(&out).unwrap());
+
     baseline.shaders.get_mut("nested/rtz.cdxil").unwrap().codegen.as_mut().unwrap().dxil_bytes = 0;
-    std::fs::write(&base, serde_json::to_vec(&baseline).unwrap()).unwrap();
+    let regressed = serde_json::to_vec(&baseline).unwrap();
+    std::fs::write(&base, &regressed).unwrap();
+    std::fs::remove_file(&linked).unwrap();
+    std::fs::hard_link(&base, &linked).unwrap();
     std::fs::write(root.join("bad.cdxil"), b"bad").unwrap();
-    let failures = replay(root, Some(&out), Some(&base)).unwrap_err();
+    let failures = replay(root, Some(&linked), Some(&base)).unwrap_err();
     assert!(failures.contains("\"bad.cdxil\""));
     assert!(failures.contains("\"nested/rtz.cdxil\": DXIL bytes grew"));
+    assert_eq!(std::fs::read(&base).unwrap(), regressed);
+    assert_eq!(std::fs::read(&linked).unwrap(), regressed);
+    assert!(replay(root, Some(&out), None).unwrap_err().contains("\"bad.cdxil\""));
     let failed: Summary = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
     assert!(failed.shaders["bad.cdxil"].error.is_some());
 }
