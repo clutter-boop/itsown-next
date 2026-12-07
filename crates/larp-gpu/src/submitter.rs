@@ -153,18 +153,18 @@ pub(crate) fn send(job: Job) -> Option<Job> {
     None
 }
 
-/// Hands `job` behind what the thread holds if it holds anything (or runs
-/// one now); else gives it back to run now, in the caller's order, which is
-/// then the same.
-pub(crate) fn behind_handed(job: Job) -> Option<Job> {
+/// Hands `item` to `run` behind what the thread holds if it holds anything
+/// (or runs a job now); else gives the item back to run in the caller's
+/// order, which is then the same.
+pub(crate) fn behind_handed<T: Send + 'static>(item: T, run: impl FnOnce(T) + Send + 'static) -> Option<T> {
     if !on() || here() {
-        return Some(job);
+        return Some(item);
     }
     let mut line = lock();
     if line.dead || (line.jobs.is_empty() && !line.busy) {
-        return Some(job);
+        return Some(item);
     }
-    line.jobs.push_back(job);
+    line.jobs.push_back(Box::new(move || run(item)));
     drop(line);
     HANDED.notify_one();
     None

@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::fence::FenceRef;
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
@@ -46,8 +47,8 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -57,7 +58,7 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -428,8 +429,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) -> bool {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.as_raw()) < *value =>
                     {
                         break;
                     }
@@ -542,17 +543,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) -> bool {
                         // that waits for the fence is looked at again there
                         // (`crate::fence::signal`); nothing that holds the
                         // lock waits for that thread.
-                        let signal = move |release: bool| {
-                            if !crate::host::late_signal(fence, value) {
-                                if release {
-                                    let _ = crate::fence::signal(fence as This, value);
-                                } else {
-                                    crate::fence::set(fence as This, value);
-                                }
-                            }
-                        };
-                        if crate::submitter::behind_handed(Box::new(move || signal(true))).is_some() {
-                            signal(false);
+                        if let Some(fence) = crate::submitter::behind_handed(fence, move |fence| signal_after(fence, value, true)) {
+                            signal_after(fence, value, false);
                         }
                     }
                 }
@@ -591,19 +583,21 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                let fence = fence.as_raw();
+                format!("a wait for the fence {fence:p} to reach {value} (now {})", crate::fence::value(fence))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {:p} to {value}", fence.as_raw()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    let fence = fence.as_raw();
+                    Some(format!("{fence:p} to {value} (now {})", crate::fence::value(fence)))
                 }
                 _ => None,
             })
@@ -817,6 +811,19 @@ extern "system" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
+
+/// Goes behind the flights in the air, or sets the fence now. A caller
+/// inside a release pass leaves looking at waiting queues to that pass.
+fn signal_after(fence: FenceRef, value: u64, release: bool) {
+    if let Some(fence) = crate::host::late_signal(fence, value) {
+        if release {
+            crate::fence::signal(fence.as_raw(), value);
+        } else {
+            crate::fence::set(fence.as_raw(), value);
+        }
+    }
+}
+
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -825,32 +832,20 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    // SAFETY: the title passes a live fence to the queue's call.
+    if hold(this, || Held::Signal(unsafe { FenceRef::new(fence) }, value)) {
         return S_OK;
     }
+    if !crate::host::late() {
+        return crate::fence::signal(fence, value);
+    }
+    // SAFETY: the title passes a live fence to the queue's call.
+    let fence = unsafe { FenceRef::new(fence) };
     // Behind what the submission thread holds, if it holds anything.
-    if crate::submitter::on() {
-        let at = fence as usize;
-        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
-            if !crate::host::late_signal(at, value) {
-                crate::fence::signal(at as This, value);
-            }
-        });
-        match crate::submitter::behind_handed(job) {
-            None => return S_OK,
-            Some(job) => {
-                job();
-                return S_OK;
-            }
-        }
+    if let Some(fence) = crate::submitter::behind_handed(fence, move |fence| signal_after(fence, value, true)) {
+        signal_after(fence, value, true);
     }
-    // Behind the submissions sent to the card and not waited for: the
-    // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
-        return S_OK;
-    }
-    let _ = this;
-    crate::fence::signal(fence, value)
+    S_OK
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -880,7 +875,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = held_lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push_back(Held::Wait(fence as usize, value));
+                // SAFETY: the title passes a live fence to the queue's call.
+                held.push_back(Held::Wait(unsafe { FenceRef::new(fence) }, value));
             }
             behind
         };
