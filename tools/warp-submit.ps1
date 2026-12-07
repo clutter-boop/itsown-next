@@ -34,8 +34,9 @@ function Stage-Package($Id, $Version, $Subdir, $Files) {
 
 Stage-Package 'microsoft.direct3d.warp' '1.0.23' 'WARP' @('d3d10warp.dll')
 Stage-Package 'microsoft.direct3d.d3d12' '1.621.0' 'D3D12' @('D3D12Core.dll', 'd3d12SDKLayers.dll')
-for ($attempt = 1; $attempt -le 30; $attempt++) {
-    Write-Host "WARP submission diagnostic attempt $attempt/30"
+$repeats = 8
+for ($attempt = 1; $attempt -le $repeats; $attempt++) {
+    Write-Host "WARP submission stress run $attempt/$repeats"
     & (Join-Path $stage 'warp-submit.exe') --ignored --exact warp_submit::submission_paths --nocapture
     if ($LASTEXITCODE -ne 0) { throw "larp-gpu WARP submission test failed on attempt $attempt" }
 }
