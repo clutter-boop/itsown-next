@@ -970,8 +970,7 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(crate::host::swap_present(&self.swap_chain));
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1185,6 +1184,7 @@ pub(crate) fn present(
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
+        let _prepare = crate::submitzones::within(crate::submitzones::Kind::FrameGeneration);
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
@@ -1202,6 +1202,7 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let _prepare = crate::submitzones::within(crate::submitzones::Kind::FrameGeneration);
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);

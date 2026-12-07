@@ -81,17 +81,38 @@ pub(crate) enum Place {
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
-    /// Waiting for flights to land, or for the card.
-    Landings,
-    /// Waiting for the submission lock outside a submission.
-    Lock,
+    /// Waiting for a host fence directly, not for the relay to land a flight.
+    CardFence,
     /// A host call of the layer's own: list resets and closes,
     /// `ExecuteCommandLists`, `UpdateTileMappings`, signals.
     Host,
+    RelaySync,
+    RelayValue,
+    RelayRefresh,
+    RelayRead,
+    RelayRun,
+    RelayListCap,
+    RelayResults,
+    RelayFence,
+    SubmitDrain,
+    FrameGeneration,
+    SwapPresent,
+    PresentReport,
+    /// Waiting for the submission lock outside a submission.
+    Lock,
+}
+
+impl Kind {
+    fn bucket(self) -> usize {
+        match self {
+            Self::Lock => Place::Lock as usize,
+            _ => PLACES + self as usize,
+        }
+    }
 }
 
 const PLACES: usize = Place::FrameWait as usize + 1;
-const BUCKETS: usize = PLACES + 2;
+const BUCKETS: usize = PLACES + Kind::Lock as usize;
 const NAMES: [&str; BUCKETS] = [
     "waiting for the submission lock",
     "planning the card's order",
@@ -119,8 +140,20 @@ const NAMES: [&str; BUCKETS] = [
     "the title's queue Signal",
     "the title's queue Wait",
     "frame event wait",
-    "waiting for landings or the card",
+    "waiting for a host card fence",
     "host calls",
+    "landing flights for synchronous work",
+    "landing flights for a title memory wait",
+    "landing flights before refreshing title memory",
+    "landing flights that write bytes needed on the CPU",
+    "landing flights before a deferred callback",
+    "landing flights at the in-flight list cap",
+    "landing flights to free card result slots",
+    "landing flights for a title fence",
+    "draining the submission worker",
+    "preparing frame generation",
+    "swap chain Present (including any Streamline hook)",
+    "reporting frame statistics",
 ];
 
 thread_local! {
@@ -277,12 +310,7 @@ impl Drop for Within {
 }
 
 pub(crate) fn within(kind: Kind) -> Within {
-    let bucket = match kind {
-        Kind::Landings => PLACES,
-        Kind::Lock => Place::Lock as usize,
-        Kind::Host => PLACES + 1,
-    };
-    push(bucket, false);
+    push(kind.bucket(), false);
     Within { _zone: wait_zone(kind) }
 }
 
@@ -292,9 +320,14 @@ fn wait_zone(kind: Kind) -> Zone {
         return Zone::off();
     }
     Zone::at(match kind {
-        Kind::Landings => at!("wait: landings or the card"),
+        Kind::CardFence => at!("wait: the card"),
+        Kind::RelaySync | Kind::RelayValue | Kind::RelayRefresh | Kind::RelayRead | Kind::RelayRun
+        | Kind::RelayListCap | Kind::RelayResults | Kind::RelayFence => at!("wait: landings"),
         Kind::Lock => at!("wait: the submission lock"),
         Kind::Host => at!("host call"),
+        Kind::PresentReport => at!("present: report frame statistics"),
+        // These already have zones where they run.
+        Kind::SubmitDrain | Kind::FrameGeneration | Kind::SwapPresent => return Zone::off(),
     })
 }
 
@@ -302,4 +335,55 @@ fn wait_zone(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn slow_present_keeps_worker_drain_generation_and_swap_present_separate() {
+        let mut timing = Timing::<BUCKETS>::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        timing.push(Place::Present as usize, true, at(0));
+        timing.push(Kind::SubmitDrain.bucket(), false, at(0));
+        assert!(timing.pop(at(100)).is_none());
+        timing.push(Kind::FrameGeneration.bucket(), false, at(100));
+        timing.push(Kind::SwapPresent.bucket(), false, at(110));
+        assert!(timing.pop(at(260)).is_none());
+        assert!(timing.pop(at(260)).is_none());
+        let call = timing.pop(at(260)).unwrap();
+        let parts = call.longest().map(|(i, took)| (NAMES[i], took.as_millis())).collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                ("swap chain Present (including any Streamline hook)", 150),
+                ("draining the submission worker", 100),
+                ("preparing frame generation", 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn slow_submission_keeps_list_cap_and_result_slot_waits_separate() {
+        let mut timing = Timing::<BUCKETS>::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        timing.push(Place::Join as usize, true, at(0));
+        timing.push(Kind::RelayResults.bucket(), false, at(0));
+        assert!(timing.pop(at(130)).is_none());
+        timing.push(Kind::RelayListCap.bucket(), false, at(130));
+        assert!(timing.pop(at(230)).is_none());
+        let call = timing.pop(at(230)).unwrap();
+        let parts = call.longest().map(|(i, took)| (NAMES[i], took.as_millis())).collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                ("landing flights to free card result slots", 130),
+                ("landing flights at the in-flight list cap", 100),
+            ]
+        );
+    }
 }
