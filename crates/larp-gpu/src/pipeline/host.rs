@@ -585,34 +585,42 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
-        // The variant's pixel stage where the pipeline has none.
-        let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::make::time_translation(|| super::quad_mask_stage(first))?),
-            _ => None,
-        };
-        // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+        let (first, visibility) = if let Some(cs) = compute {
+            (cs, D3D12_SHADER_VISIBILITY_ALL)
         } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+            match (mesh, find("vertex")) {
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
-            };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
-            stages
+            }
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
-        }
-        if !super::make::time_translation(|| stages.iter().all(|&(s, _, quad)| translation(s, quad).is_some())) {
-            return None;
-        }
+        // A build borrows or inflates each stage just once. The owners
+        // stay here until the driver has returned, also on the cache's
+        // retry path. The generated stages and the blob key see the same
+        // original bytes as the driver.
+        let translated = super::make::time_translation(|| first.translated())?;
+        let first_code = translated.code()?;
+        let pixel = find("pixel");
+        let quad_stage = if quad && pixel.is_none() {
+            Some(super::make::time_translation(|| super::quad_mask_stage(first, &first_code))?)
+        } else {
+            None
+        };
+        let pixel = pixel.map(|ps| (ps, quad)).or_else(|| quad_stage.as_ref().map(|ps| (ps, false)));
+        let pixel = match pixel {
+            Some((ps, quad)) => {
+                let t = super::make::time_translation(|| if quad { ps.quad_translated() } else { ps.translated() })?;
+                Some((ps, quad, t, t.code()?))
+            }
+            None => None,
+        };
+        let stages = std::iter::once((first, visibility, false, translated)).chain(
+            pixel.as_ref().map(|&(ps, quad, t, _)| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, t)),
+        );
+        let bytes = [Some(first_code.as_ref()), pixel.as_ref().map(|(_, _, _, code)| code.as_ref())];
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -622,8 +630,7 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+        for (shader, visibility, quad, translated) in stages {
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -756,14 +763,12 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            bytes[i].map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            })
         };
+        let [first_bytes, pixel_bytes] = bytes.map(Option::unwrap_or_default);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -771,7 +776,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[first_bytes], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -838,7 +843,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[first_bytes, pixel_bytes],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -880,9 +885,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match super::make::time_translation(|| larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..]))) {
+            match super::make::time_translation(|| larp_shader::emit::rect_list_gs(first_bytes, bytes[1])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -925,13 +928,13 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[first_bytes, pixel_bytes, &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[first_bytes, pixel_bytes],
                 &state,
             ),
         };
@@ -1236,15 +1239,6 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
-}
-
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
 fn root_signature(
