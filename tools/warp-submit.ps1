@@ -1,6 +1,7 @@
 param(
     [string]$Toolchain = 'stable-x86_64-pc-windows-msvc',
-    [string]$Baseline
+    [string]$Baseline,
+    [switch]$Workspace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,7 +10,9 @@ Set-Location (Join-Path $PSScriptRoot '..')
 # Stage a single test executable, so the pinned runtimes cannot change which
 # D3D12 DLLs the launcher or the independent shader tests see.
 function Build-Harness {
-    $messages = cargo "+$Toolchain" test --release --locked -p larp-gpu --lib --no-run --message-format=json
+    # Match the workspace precompile in CI; standalone and A/B runs build only larp-gpu.
+    [string[]]$selection = if ($Workspace -and !$Baseline) { '--workspace' } else { '-p', 'larp-gpu' }
+    $messages = cargo "+$Toolchain" test --release --locked @selection --lib --no-run --message-format=json
     if ($LASTEXITCODE -ne 0) {
         $messages | ForEach-Object { ($_ | ConvertFrom-Json).message.rendered } | Where-Object { $_ } | Out-Host
         throw 'Could not build the larp-gpu test executable'
