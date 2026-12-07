@@ -193,6 +193,20 @@ unsafe fn command_list(device: &ID3D12Device) -> (ID3D12CommandAllocator, ID3D12
     }
 }
 
+fn shader_heaps(device: &ID3D12Device) -> [Option<ID3D12DescriptorHeap>; 2] {
+    [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER].map(|kind| {
+        // SAFETY: the heap description is valid for either shader-visible type.
+        Some(unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })
+        }.expect("create shader-visible test heap"))
+    })
+}
+
 unsafe fn submit(queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandList) {
     unsafe {
         list.Close().expect("close command list");
@@ -283,9 +297,11 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
         write_upload(&upload, &input);
         let queue = command_queue(dev);
         let (_alloc, list) = command_list(dev);
+        let heaps = shader_heaps(dev);
         list.CopyBufferRegion(&gpu, 0, &upload, 0, bytes);
         list.ResourceBarrier(&[transition(&gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetPipelineState(&pso);
+        list.SetDescriptorHeaps(&heaps);
         list.SetComputeRootSignature(&root);
         list.SetComputeRoot32BitConstants(0, user_data.len() as u32, user_data.as_ptr().cast(), 0);
         list.SetComputeRootUnorderedAccessView(1, gpu.GetGPUVirtualAddress());
@@ -303,6 +319,58 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
     }
 }
 
+const MESH_TARGET: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+
+fn mesh_pipeline(host: &Host, mesh: &HostShader, pixel: &HostShader) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    #[repr(C, align(8))]
+    struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        mesh: Sub<D3D12_SHADER_BYTECODE>,
+        pixel: Sub<D3D12_SHADER_BYTECODE>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        rasterizer: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    }
+    let root = host.root_signature_for(&[
+        (mesh, D3D12_SHADER_VISIBILITY_MESH),
+        (pixel, D3D12_SHADER_VISIBILITY_PIXEL),
+    ]).expect("create mesh/pixel root signature");
+    let bytecode = |shader: &HostShader| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: shader.dxil.as_ptr().cast(),
+        BytecodeLength: shader.dxil.len(),
+    };
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = MESH_TARGET;
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        mesh: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(mesh)),
+        pixel: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(pixel)),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        rasterizer: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        }),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+    };
+    let device: ID3D12Device2 = host.device.cast().expect("query pipeline stream interface");
+    // SAFETY: the stream and referenced objects live through pipeline creation.
+    let pso = unsafe { device.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<Stream>(),
+        pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+    }) }.unwrap_or_else(|error| {
+        eprintln!("create translated mesh/pixel PSO: {error}");
+        debug_errors(&host.device);
+        panic!("create translated mesh/pixel PSO: {error}");
+    });
+    (root, pso)
+}
+
 fn mesh_pixel() {
     let host = host();
     let mesh = translated(&common::mesh());
@@ -318,7 +386,7 @@ fn mesh_pixel() {
             eprintln!("SKIP mesh execution: WARP reports no mesh shader tier (both DXIL blobs validated)");
             return;
         }
-        let (root, pso) = host.mesh_pipeline(&mesh, &pixel).expect("create translated mesh/pixel PSO");
+        let (root, pso) = mesh_pipeline(&host, &mesh, &pixel);
         const SIDE: i32 = 16;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -326,7 +394,7 @@ fn mesh_pixel() {
             Height: SIDE as u32,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Format: MESH_TARGET,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
@@ -344,6 +412,7 @@ fn mesh_pixel() {
         dev.CreateRenderTargetView(&target, None, rtv);
         let queue = command_queue(dev);
         let (_alloc, list) = command_list(dev);
+        let heaps = shader_heaps(dev);
         let mesh_list: ID3D12GraphicsCommandList6 = list.cast().expect("mesh commands on WARP");
         list.ClearRenderTargetView(rtv, &[0., 1., 0., 1.], None);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -351,6 +420,7 @@ fn mesh_pixel() {
             Width: SIDE as f32, Height: SIDE as f32, MaxDepth: 1., ..Default::default()
         }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: SIDE, bottom: SIDE }]);
+        list.SetDescriptorHeaps(&heaps);
         list.SetGraphicsRootSignature(&root);
         list.SetGraphicsRoot32BitConstant(0, 0, 0);
         list.SetGraphicsRoot32BitConstant(1, 0, 0);
