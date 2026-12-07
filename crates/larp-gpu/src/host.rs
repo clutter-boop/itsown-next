@@ -22,6 +22,9 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+mod sweep;
+use sweep::Sweep;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -464,8 +467,25 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
+/// Whether to sweep without settling flights; off restores the old wait.
+pub(crate) fn nonblocking_sweep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NONBLOCKING_SWEEP").as_deref() != Ok("0"))
+}
+
+/// Before a submission starts: lets go of idle staged views and loose
+/// copies of windows of title memory. Run 5 spent 107–153 ms apiece in
+/// 14 submit-worker settles for this cleanup, about five seconds apart.
+/// Emptying both queues buys nothing for lifetime safety: the relay
+/// checks the fences and hands lists to the lander after copy-back;
+/// unlanded lists still hold their shadow copies and their staged-view
+/// serials. The shadow sweep skips copies with other Arc or COM owners,
+/// and the staged-view sweep retires slots behind the last list that
+/// could name them. Thus a sweep can reclaim what is already unused and
+/// leave the rest to list retirement or the next sweep, without polling
+/// or waiting on a fence itself (even `settle_sent` waits for the relay).
+/// Keep the same sweep cadence and the same idle and RAM-pressure limits,
+/// so continuous GPU work cannot starve reclamation.
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
@@ -4206,7 +4226,7 @@ static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::ato
 /// waited, microseconds of the relay's waits for fetches of card copies'
 /// pieces that ended meanwhile, settles that left nothing in the air (the
 /// card had nothing of ours queued when the submission went on preparing).
-/// Then the settles made for the sweep ([`SWEEP_SETTLE_MS`]) and their
+/// Then the settles made for the sweep ([`sweep::SWEEP_SETTLE_MS`]) and their
 /// microseconds. Then, of the settling submissions' steps, those before
 /// the first that the flights block (which could be done while waiting),
 /// and all of them.
@@ -4294,14 +4314,6 @@ impl ReadSettle {
         READ_SETTLES[5].fetch_add(u64::from(left == 0), Ordering::Relaxed);
     }
 }
-
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
-const SWEEP_SETTLE_MS: u64 = 5000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -5683,7 +5695,7 @@ fn late_line(frames: f64, r: [f64; 5]) {
             r[4] as f64 / 1e3 / frames,
             r[8] as f64 / n,
             r[9] as f64 / n,
-            SWEEP_SETTLE_MS,
+            sweep::SWEEP_SETTLE_MS,
             r[6] as f64 / frames,
             r[7] as f64 / 1e3 / frames,
         );
@@ -8874,28 +8886,27 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
-        let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let behind = late && flying();
+        let elapsed = if behind { now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed)) } else { 0 };
+        let action = sweep::next(behind, elapsed, nonblocking_sweep());
+        if action != Sweep::Skip {
+            if action == Sweep::Settle {
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+            if action == Sweep::InFlight {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("cleanup sweep: ran with flights still in the air, without waiting for the GPU"));
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -12506,6 +12517,7 @@ impl Meter {
         copy_line(frames);
         crate::barriers::dedup_line(frames);
         crate::rt::idle_barrier_line(frames);
+        crate::indirect::mesh_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
