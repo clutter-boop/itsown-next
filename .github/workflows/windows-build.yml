@@ -79,6 +79,7 @@ jobs:
         shell: bash
         env:
           LARP_SHADER_CORPUS_TAR_GZ_B64: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TAR_GZ_B64 || '' }}
+          LARP_SHADER_CORPUS_TAR_GZ_B64_2: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TAR_GZ_B64_2 || '' }}
           LARP_SHADER_CORPUS_URL: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_URL || '' }}
           LARP_SHADER_CORPUS_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.LARP_SHADER_CORPUS_TOKEN || '' }}
         run: python -B tools/prepare_shader_corpus.py
