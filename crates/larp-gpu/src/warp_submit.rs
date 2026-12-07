@@ -576,6 +576,9 @@ fn transient_tables_case(threaded: bool) {
             if pass != 0 {
                 builds.push(started.elapsed());
             }
+            if pass == LISTS {
+                state.warp_check_transient_owed();
+            }
             assert_ne!(last, descriptors.title_null(), "the fixture must build real view slots");
             // SAFETY: the buffers outlive the fence; the source promotes to
             // COPY_SOURCE and the readback destination stays in COPY_DEST.

@@ -152,6 +152,10 @@ pub fn heap_pass_submit() -> bool {
 pub fn skip_unchanged_heap_picks() -> bool {
     draw::skip_unchanged_heap_picks()
 }
+/// Whether the transient table walk also tallies entries that still owe work.
+pub fn fuse_transient_table_owed() -> bool {
+    draw::fuse_transient_table_owed()
+}
 /// Whether placed textures reuse the size their allocation returned
 /// instead of asking the driver again (`texevents`; on by default), for
 /// the same line.

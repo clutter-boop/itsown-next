@@ -5459,6 +5459,10 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            let fused = layout != 0 && fuse_transient_table_owed();
+            if fused {
+                built.reset_owing();
+            }
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
@@ -5493,6 +5497,9 @@ impl State {
                         if was_bytes {
                             built.bytes.push(k);
                         }
+                        if fused {
+                            built.note_owed(built.entries[i]);
+                        }
                         carried += 1;
                         continue;
                     }
@@ -5518,9 +5525,15 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                let walked = walked(e, &entry);
+                built.entries[i] = walked;
+                if fused {
+                    built.note_owed(walked);
+                }
             }
-            built.owe();
+            if !fused {
+                built.owe();
+            }
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -5675,6 +5688,22 @@ impl State {
         self.lent = Some(std::mem::replace(self.built_mut(false, at), built));
         stood?;
         Some(&self.built_ref(false, at).words)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warp_check_transient_owed(&self) {
+        let built = self.built_ref(false, At::Slot(0));
+        let mut owing = vec![0u64; built.words.len().div_ceil(64)];
+        let mut owed = 0;
+        for &e in &built.entries {
+            if e & OWED != 0 {
+                let k = (e & crate::tablefill::INDEX) as usize;
+                owing[k / 64] |= 1 << (k % 64);
+                owed += 1;
+            }
+        }
+        assert_eq!(built.owed, owed);
+        assert_eq!(built.owing, owing);
     }
 
     /// Diagnostics builds: the word a build finds
@@ -6975,12 +7004,29 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+pub(crate) fn fuse_transient_table_owed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FUSE_TRANSIENT_TABLE_OWED").is_none_or(|v| v != "0"))
+}
+
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
-    fn owe(&mut self) {
+    fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+    }
+
+    fn note_owed(&mut self, entry: u32) {
+        if entry & OWED != 0 {
+            let k = (entry & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        }
+    }
+
+    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    fn owe(&mut self) {
+        self.reset_owing();
         for &e in &self.entries {
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
