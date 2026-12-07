@@ -148,6 +148,10 @@ pub fn upload_heap() -> bool {
 pub fn heap_pass_submit() -> bool {
     draw::heap_pass_on_submit()
 }
+/// Whether heap slots whose picks did not change skip the bookkeeping.
+pub fn skip_unchanged_heap_picks() -> bool {
+    draw::skip_unchanged_heap_picks()
+}
 /// Whether placed textures reuse the size their allocation returned
 /// instead of asking the driver again (`texevents`; on by default), for
 /// the same line.
