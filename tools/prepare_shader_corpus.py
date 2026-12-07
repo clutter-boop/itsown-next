@@ -1,6 +1,7 @@
 """Prepare an authorized shader corpus in the Windows CI runner's temp directory."""
 
 import base64
+import gzip
 import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -51,18 +52,23 @@ def extract(archive, root, *, allow_zip):
                 if not member.is_dir():
                     write(member.filename, lambda: bundle.open(member))
     else:
-        with tarfile.open(archive, "r:gz") as bundle:
+        with gzip.open(archive, "rb") as stream, tarfile.open(fileobj=stream, mode="r:") as bundle:
             for member in bundle:
                 if member.isfile():
                     write(member.name, lambda: bundle.extractfile(member))
                 elif not member.isdir():
                     raise CorpusError("Shader corpus tar must contain only regular files and directories.")
+            # Tar stops at its end marker; read through the gzip trailer to detect truncation.
+            while stream.read(65536):
+                pass
 
 
 def prepare(env):
     part1 = env.get("LARP_SHADER_CORPUS_TAR_GZ_B64", "").strip()
     part2 = env.get("LARP_SHADER_CORPUS_TAR_GZ_B64_2", "").strip()
-    encoded = part1 + part2 if part1 and part2 else ""
+    if part2 and not part1:
+        raise CorpusError("LARP_SHADER_CORPUS_TAR_GZ_B64_2 is set without LARP_SHADER_CORPUS_TAR_GZ_B64.")
+    encoded = part1 + part2
     url = env.get("LARP_SHADER_CORPUS_URL", "")
     if not encoded and not url:
         print("Private shader corpus not configured; running synthetic self-tests only.")
@@ -120,7 +126,7 @@ if __name__ == "__main__":
     except CorpusError as error:
         print(error, file=sys.stderr)
         sys.exit(1)
-    except (ValueError, tarfile.TarError, zipfile.BadZipFile, OSError) as error:
+    except (ValueError, EOFError, tarfile.TarError, zipfile.BadZipFile, OSError) as error:
         # Do not emit untrusted archive metadata or download credentials in CI logs.
         print(f"Could not prepare the private shader corpus ({type(error).__name__}).", file=sys.stderr)
         sys.exit(1)
