@@ -30,6 +30,7 @@ mod byteviews;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod mesh_dred;
 mod heaps;
 mod sparse;
 pub mod cardmem;

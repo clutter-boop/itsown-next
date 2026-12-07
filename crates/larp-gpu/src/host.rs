@@ -1832,8 +1832,10 @@ pub(crate) struct HostList {
     pub(crate) zones: crate::cardzones::OnList,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
-    /// range a copy reads.
+    /// range a copy reads. Mesh bindings are sparse, keyed by marker ordinal.
     notes: Mutex<Vec<Note>>,
+    mesh_notes: Mutex<Vec<(usize, crate::mesh_dred::Mesh)>>,
+    mesh_producers: Mutex<Vec<crate::mesh_dred::Producer>>,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -4505,6 +4507,8 @@ enum Planned {
 }
 
 thread_local! {
+    static MESH_PRODUCERS: std::cell::RefCell<FastMap<usize, Vec<crate::mesh_dred::Producer>>> = Default::default();
+
     /// The card copies of the submission the thread prepares, sent in a
     /// list of their own right behind the send-up of host copies' changes
     /// and ahead of the submission's lists ([`Host::card_before`]).
@@ -4550,24 +4554,41 @@ fn plan_card_order(runs: &[&HostList]) {
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
+    let mesh_lists: Vec<bool> = if dred_on() {
+        runs.iter().map(|list| !list.mesh_notes.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).collect()
+    } else {
+        Vec::new()
+    };
+    let capture = mesh_lists.contains(&true);
+    if capture {
+        MESH_PRODUCERS.with(|p| p.borrow_mut().clear());
+    }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (written, by_copy, owners, producers) = {
         let line = line();
         if line.written.is_empty() {
             return;
         }
         // By the copy's address (each looked up by it below).
         let mut owners: FastMap<usize, Arc<crate::shadow::Shadow>> = FastMap::default();
+        let mut producers: FastMap<usize, Vec<(u64, usize, usize)>> = FastMap::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     owners.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
                 }
+                if capture {
+                    for (shadow, ranges) in &flight.back {
+                        producers.entry(Arc::as_ptr(shadow) as usize).or_default().extend(
+                            ranges.iter().map(|&(a, b)| (flight.number, a, b)),
+                        );
+                    }
+                }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.written.clone(), line.by_copy.clone(), owners, producers)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step address, kind, the
@@ -4633,6 +4654,24 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
+    // Match the ranges in the same snapshot the planner used. A flight's
+    // declaration is a possible writer, not proof that its shader stored.
+    let note_source = |step, source: &Arc<crate::shadow::Shadow>, from: usize, to: usize, dest: u64| {
+        if let Some(ranges) = producers.get(&key(source)) {
+            MESH_PRODUCERS.with(|p| {
+                let mut p = p.borrow_mut();
+                for &(flight, a, b) in ranges {
+                    let (a, b) = (a.max(from), b.min(to));
+                    if a < b {
+                        p.entry(step).or_default().push(crate::mesh_dred::Producer {
+                            flight, title_from: a as u64, title_to: b as u64,
+                            dest: dest + (a - from) as u64, source: source.gpu(a as u64),
+                        });
+                    }
+                }
+            });
+        }
+    };
     let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
@@ -4664,6 +4703,11 @@ fn plan_card_order(runs: &[&HostList]) {
                     // on the CPU takes them as they were before all lists).
                     && !shaders_write(owner, t.list, src, src + len)
                 {
+                    if mesh_lists.get(t.list) == Some(&true) {
+                        // SAFETY: the scratch chunk is held by this list.
+                        let dest = unsafe { chunk.GetGPUVirtualAddress() } + at;
+                        note_source(t.at, &shadow, src, src + len, dest);
+                    }
                     plan.insert(t.at, Planned::Fill(shadow, chunk, at, from, t.list, src, src + len));
                 } else {
                     plan.insert(t.at, Planned::Wait(t.list, src, src + len));
@@ -4803,6 +4847,13 @@ fn plan_card_order(runs: &[&HostList]) {
                 say_blocked_refresh(copy, from, to, &by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
+                        if mesh_lists.get(t.list) == Some(&true)
+                            && let Planned::Refresh(pieces) = &p
+                        {
+                            for (source, a, b) in pieces {
+                                note_source(t.at, source, *a, *b, copy.gpu(*a as u64));
+                            }
+                        }
                         plan.insert(t.at, p);
                     }
                     Err(_) => {
@@ -6210,6 +6261,8 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                mesh_notes: Mutex::default(),
+                mesh_producers: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9552,21 +9605,29 @@ impl Host {
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
                     if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
+                        let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                            history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, range))| {
+                                    let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+                                    (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                                })
+                                .collect()
+                        });
+                        text.push_str(&in_flight(history, &markers, done as usize, |text, index| {
+                            if let Some(r) = run {
+                                let meshes = r.mesh_notes.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Ok(i) = meshes.binary_search_by_key(&index, |(index, _)| *index) {
+                                    let producers = r.mesh_producers.lock().unwrap_or_else(|e| e.into_inner());
+                                    meshes[i].1.append(text, &producers);
+                                }
+                            }
+                        }));
                     } else if let Some(r) = run {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
@@ -9901,6 +9962,8 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_producers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -10286,6 +10349,18 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((what, range));
+    }
+
+    /// The mesh binding has the same marker ordinal as the preceding note.
+    pub(crate) fn mesh_bindings(&self, mesh: crate::mesh_dred::Mesh) {
+        let index = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() - 1;
+        self.mesh_notes.lock().unwrap_or_else(|e| e.into_inner()).push((index, mesh));
+    }
+
+    fn mesh_refresh_producers(&self, step: &Step) {
+        if let Some(producers) = MESH_PRODUCERS.with(|p| p.borrow_mut().remove(&(std::ptr::from_ref(step) as usize))) {
+            self.mesh_producers.lock().unwrap_or_else(|e| e.into_inner()).extend(producers);
+        }
     }
 
     /// A submission takes this host list for a title list holding `repeat`.
@@ -11166,6 +11241,9 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dred_on() {
+            self.mesh_producers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -11242,6 +11320,9 @@ impl HostList {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
                         _ => None,
                     }) {
+                        if dred_on() {
+                            self.mesh_refresh_producers(step);
+                        }
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -11276,6 +11357,9 @@ impl HostList {
                     // lands.
                     PLANNED.with(|p| {
                         if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                            if dred_on() {
+                                self.mesh_refresh_producers(step);
+                            }
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
                                     {
@@ -13593,7 +13677,12 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
-fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
+fn in_flight(
+    history: &[D3D12_AUTO_BREADCRUMB_OP],
+    markers: &[(u32, String)],
+    done: usize,
+    mut bindings: impl FnMut(&mut String, usize),
+) -> String {
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
@@ -13614,11 +13703,32 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         let marker = i
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-            .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+            .and_then(|m| markers.binary_search_by_key(&m, |(at, _)| *at as usize).ok());
+        let label = marker.map_or("no marker", |index| markers[index].1.as_str());
+        text.push_str(&format!("; command {i} (op {}): {label}", op.0));
+        if let Some(index) = marker {
+            bindings(&mut text, index);
+        }
     }
     text
+}
+
+#[cfg(test)]
+#[test]
+fn stopped_window_only_formats_its_own_bindings() {
+    let marker = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    let barrier = D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let mesh = D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH;
+    let history = [marker, mesh, barrier, marker, mesh, marker, mesh, barrier, marker, mesh];
+    let notes = [(0, "first".into()), (3, "before".into()), (5, "stopped".into()), (8, "last".into())];
+    let mut formatted = Vec::new();
+    let text = in_flight(&history, &notes, 6, |out, index| {
+        formatted.push(index);
+        out.push_str(" bindings");
+    });
+    assert_eq!(formatted, [1, 2]);
+    assert!(text.contains("stopped bindings"));
+    assert!(!text.contains("last"));
 }
 
 pub(crate) fn transition(
