@@ -1245,6 +1245,72 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn submitter_releases_fence_signals_in_order() {
+        use std::ptr::null;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::{QUEUE_IIDS, QueueDesc, create, release, signal, wait};
+        use crate::fence::{self, FenceRef};
+        use crate::object::{self, S_OK, This};
+        use crate::submitter;
+
+        struct Queue(This);
+        impl Drop for Queue {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    release(self.0);
+                }
+            }
+        }
+
+        let make_fence = || {
+            let mut raw = null();
+            assert_eq!(fence::create(null(), 0, 0, &fence::FENCE_IIDS[0], &mut raw), S_OK);
+            // SAFETY: creation handed us a live reference. Give it back
+            // once the owned FenceRef has taken its own.
+            let fence = unsafe { FenceRef::new(raw) };
+            object::release(raw);
+            fence
+        };
+        let mut queue = Queue(null());
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        assert_eq!(create(null(), &desc, &QUEUE_IIDS[0], &mut queue.0), S_OK);
+        let first = make_fence();
+        let next = make_fence();
+        let done = make_fence();
+        // SAFETY: keep references to the live fences for the submitter jobs.
+        let gate = unsafe { FenceRef::new(next.as_raw()) };
+        let observed = unsafe { FenceRef::new(done.as_raw()) };
+        let final_value = unsafe { FenceRef::new(done.as_raw()) };
+        let timeout = Duration::from_secs(5);
+        let (resume, paused) = mpsc::channel();
+        let (report, reports) = mpsc::channel();
+        let inside = report.clone();
+        assert!(submitter::send(Box::new(move || {
+            paused.recv_timeout(timeout).unwrap();
+            assert_eq!(fence::signal(next.as_raw(), 1), S_OK);
+            inside.send(fence::value(observed.as_raw())).unwrap();
+        })).is_none());
+
+        assert_eq!(wait(queue.0, first.as_raw(), 1), S_OK);
+        assert_eq!(signal(queue.0, done.as_raw(), 3), S_OK);
+        assert_eq!(fence::signal(first.as_raw(), 1), S_OK);
+        // The first signal is now handed, behind the paused job. That
+        // very job releases this next signal before the first can run.
+        assert_eq!(wait(queue.0, gate.as_raw(), 1), S_OK);
+        assert_eq!(signal(queue.0, done.as_raw(), 4), S_OK);
+        assert_eq!(fence::value(done.as_raw()), 0);
+        resume.send(()).unwrap();
+        let during = reports.recv_timeout(timeout).unwrap();
+        assert!(submitter::send(Box::new(move || {
+            report.send(fence::value(final_value.as_raw())).unwrap();
+        })).is_none());
+        let after = reports.recv_timeout(timeout).unwrap();
+        assert_eq!((during, after), (0, 4), "a released signal overtook the handed signal");
+    }
+
+    #[test]
     fn present_rechecks_waits_after_released_writes_are_published() {
         let published = Cell::new(0);
         let handed = Cell::new(1);

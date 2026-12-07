@@ -8561,7 +8561,7 @@ impl Host {
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         // With the submission thread on, there, behind what it was handed
         // before (`crate::submitter`).
-        if crate::submitter::on() && !crate::submitter::here() {
+        if crate::submitter::on() {
             let moved = crate::submitter::Moved((lists, order));
             let job: Box<dyn FnOnce() + Send> = Box::new(move || {
                 let moved = moved;
