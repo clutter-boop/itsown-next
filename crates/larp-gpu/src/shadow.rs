@@ -1718,7 +1718,7 @@ pub(crate) fn memory() -> [u64; 6] {
         (seen.len() as u64, bytes)
     };
     let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = SNAPSHOT_POOL.buffers.lock().unwrap_or_else(|e| e.into_inner());
         (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
     };
     [
