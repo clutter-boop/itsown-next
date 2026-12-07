@@ -64,7 +64,7 @@ jobs:
         run: cargo +stable-x86_64-pc-windows-msvc test --release --locked -p larp-shader --test perf_codegen -- --nocapture
 
       - name: Provision current WARP and D3D12 debug layers
-        run: ./tools/install-test-warp.ps1
+        run: ./tools/install-test-warp.ps1 -Toolchain stable-x86_64-pc-windows-msvc
 
       # Agility's matching layers still need the system Graphics Tools capability.
       # If this image cannot install it, the WARP tests log the unavailable layer
