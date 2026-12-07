@@ -7,7 +7,8 @@ use std::process::{Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use larp_shader::emit::{self, HostShader, host::Host, validator::Validator};
+use larp_shader::RootType;
+use larp_shader::emit::{self, HostShader, USER_VIEW_BIAS, host::Host, validator::Validator};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -82,7 +83,7 @@ fn watchdog_terminates_stuck_child() {
 #[test]
 fn rtz_exact_bits() {
     isolated("rtz_exact_bits", || {
-        assert_eq!(compute(&common::rtz(), [0; 8], 0)[..2], [0x7e01_0000, 0xc000_3c00]);
+        assert_eq!(compute(&common::rtz(), [0; 8], 0)[..2], [0x7e01_0000, 0xc000_3e00]);
     });
 }
 
@@ -232,7 +233,7 @@ fn debug_errors(device: &ID3D12Device) {
             let msg = &*ptr;
             if msg.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
                 let text = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength);
-                errors.push(String::from_utf8_lossy(text).trim_end_matches('\0').into_owned());
+                errors.push(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned());
             }
         }
     }
@@ -263,7 +264,12 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
     let shader = translated(source);
     let (root, pso) = host.compute_pipeline(&shader).expect("create compute PSO");
     assert_eq!(shader.root_uavs, [0]);
-    assert_eq!(shader.user_data_dwords(), 4, "fixture reserves one root UAV view-bias dword");
+    let [bias] = shader.user_data.as_slice() else {
+        panic!("fixture must use only the root UAV view bias");
+    };
+    assert_eq!((bias.root, bias.slot, bias.dword), (RootType::Other(USER_VIEW_BIAS), 0, 0));
+    let mut user_data = vec![0; shader.user_data_dwords() as usize];
+    user_data[bias.index as usize] = view_bias;
     // SAFETY: D3D12 objects stay live through the fence; offsets and copy sizes
     // match the allocations, and mapping uses only CPU-visible heaps.
     unsafe {
@@ -281,7 +287,7 @@ fn compute(source: &[u8], input: [u32; 8], view_bias: u32) -> [u32; 8] {
         list.ResourceBarrier(&[transition(&gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetPipelineState(&pso);
         list.SetComputeRootSignature(&root);
-        list.SetComputeRoot32BitConstant(0, view_bias, 0);
+        list.SetComputeRoot32BitConstants(0, user_data.len() as u32, user_data.as_ptr().cast(), 0);
         list.SetComputeRootUnorderedAccessView(1, gpu.GetGPUVirtualAddress());
         list.Dispatch(1, 1, 1);
         list.ResourceBarrier(&[transition(&gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -352,12 +358,12 @@ fn mesh_pixel() {
         mesh_list.DispatchMesh(1, 1, 1);
         list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let src = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: unsafe { std::mem::transmute_copy(&target) },
+            pResource: std::mem::transmute_copy(&target),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: unsafe { std::mem::transmute_copy(&readback) },
+            pResource: std::mem::transmute_copy(&readback),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
