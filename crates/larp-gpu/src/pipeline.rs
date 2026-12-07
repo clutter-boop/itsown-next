@@ -1029,6 +1029,10 @@ pub(super) fn hot_warmup() -> bool {
     profile::on()
 }
 
+pub(super) fn hot_tail() -> bool {
+    make::hot_tail_on()
+}
+
 pub(super) fn retain_slow() -> bool {
     retain::on()
 }

@@ -213,6 +213,10 @@ pub fn share_created_shaders() -> bool {
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
 }
+/// Whether capped hot warmup continues before render phases are ready.
+pub fn pipeline_hot_tail() -> bool {
+    pipeline::hot_tail()
+}
 /// Whether warmup retains live graphics PSOs from previous slow
 /// gameplay demands (on by default), for the startup defaults line.
 pub fn pipeline_retain_slow() -> bool {

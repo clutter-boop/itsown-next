@@ -61,6 +61,7 @@ pub fn report_defaults() {
          queued creation-list shader containers shared {} (LARP_SHARE_CREATED_SHADERS=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
+         capped hot warmup continued before render phases {} (LARP_PIPELINE_HOT_TAIL=0), \
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
          the memory commit census {} (LARP_COMMIT_CENSUS=0), adjacent duplicate host global barriers skipped {} \
          (LARP_DEDUP_GLOBAL_BARRIERS=0), redundant ray-tracing post-build UAV barriers skipped {} \
@@ -85,6 +86,7 @@ pub fn report_defaults() {
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
         state(larp_gpu::pipeline_hot_warmup()),
+        state(larp_gpu::pipeline_hot_tail()),
         state(larp_gpu::pipeline_retain_slow()),
         state(larp_gpu::commit_census()),
         state(larp_gpu::dedup_global_barriers()),
