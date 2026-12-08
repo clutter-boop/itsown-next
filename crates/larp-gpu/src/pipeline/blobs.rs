@@ -405,6 +405,10 @@ impl Timed {
         self.0[0].load(Relaxed)
     }
 
+    fn total_us(&self) -> u64 {
+        self.0[1].load(Relaxed)
+    }
+
     /// "<n> in <total> ms, longest <longest> ms".
     fn text(&self) -> String {
         let ms = |i: usize| self.0[i].load(Relaxed) as f64 / 1e3;
@@ -456,6 +460,10 @@ static COUNTS: Counts = Counts {
     without: [const { Timed::new() }; 3],
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
+
+pub(super) fn warmup_times_us() -> (u64, [u64; 3]) {
+    (COUNTS.read.total_us(), COUNTS.with_blob.each_ref().map(Timed::total_us))
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());

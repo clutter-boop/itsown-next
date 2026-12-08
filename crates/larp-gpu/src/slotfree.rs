@@ -17,7 +17,7 @@
 //!
 //! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
 //! on the title's thread) queues the slot, and it is pushed ([`send`], and
-//! at each later free) when [`FRAMES`] frames have begun since and every
+//! at each later free) when [`queue::FRAMES`] frames have begun since and every
 //! submission started by then has finished. The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
 //! has processed), not its render thread's, and a frame's lists are all
@@ -64,29 +64,20 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+mod queue;
+
+use self::queue::{LIMIT, Queue};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
-const FRAMES: u64 = 3;
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
-const LIMIT: usize = 65_536;
-
-struct Waiting {
-    slot: u64,
-    kept_buffer: bool,
-    /// The frame of the free.
-    frame: u64,
-    /// The last submission started when [`FRAMES`] frames had begun since
-    /// the free; 0 until then.
-    stamp: u64,
+/// Whether the wait queue skips entries that already have a fence stamp,
+/// for the startup defaults line and the scan itself.
+pub fn stamp_cursor_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_SLOTFREE_STAMP_CURSOR").is_some_and(|v| v == "0"))
 }
-
-static QUEUE: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -135,7 +126,7 @@ pub fn defer(slot: u64) {
     let frame = crate::frame::current();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(Waiting { slot, kept_buffer, frame, stamp: 0 });
+        q.push(slot, kept_buffer, frame);
         MOST.fetch_max(q.len() as u64, Relaxed);
     }
     send();
@@ -152,33 +143,13 @@ pub(crate) fn send() {
     }
     let frame = crate::frame::current();
     let (started, finished) = (crate::host::started(), crate::host::finished());
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    {
+    let cursor = stamp_cursor_enabled();
+    let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.is_empty() {
-            return;
-        }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
-        while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-            ready.push((w.slot, w.kept_buffer));
-            q.pop_front();
-        }
+        q.take_ready(frame, started, finished, cursor)
+    };
+    if waited_frames != 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);

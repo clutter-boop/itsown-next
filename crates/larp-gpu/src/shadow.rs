@@ -85,7 +85,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<ActiveSnapshot<'static>>>,
     /// When the copy was last asked for (`crate::host::moment`): a window
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
@@ -692,44 +692,151 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
-/// An empty buffer with room for `n` bytes, from the pool if it has one
-/// of about that size: a small copy's snapshot took the 174 MB buffer kept
-/// for the big heap's, which then got another, until eight of them were
-/// reserved (1.4 GB in one run).
-fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+/// A checked-out CPU buffer. Its allocation stays where the queued copy
+/// jobs expect it until returned; only bytes within declared ranges are
+/// used. Charge its capacity until the buffer goes back to the pool or
+/// the shadow holding it is dropped, even if copy-back never returns it.
+struct ActiveSnapshot<'a> {
+    buffer: Vec<u8>,
+    active: &'a AtomicU64,
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+impl ActiveSnapshot<'_> {
+    fn uncount(&self) {
+        let capacity = self.buffer.capacity();
+        if capacity != 0 {
+            self.active.fetch_sub(capacity as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn into_idle(mut self) -> Vec<u8> {
+        self.uncount();
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+impl Drop for ActiveSnapshot<'_> {
+    fn drop(&mut self) {
+        self.uncount();
+    }
+}
+
+/// Snapshot memory kept for reuse (already touched, so no page faults).
+/// Update the idle count under the same lock that decides which buffers
+/// stay; readers of the census need neither that lock nor a shadow's.
+struct SnapshotPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    kept: usize,
+    active: AtomicU64,
+    idle: AtomicU64,
+}
+
+static SNAPSHOT_POOL: SnapshotPool = SnapshotPool::new(512 << 20);
+
+impl SnapshotPool {
+    const fn new(kept: usize) -> Self {
+        Self { buffers: Mutex::new(Vec::new()), kept, active: AtomicU64::new(0), idle: AtomicU64::new(0) }
+    }
+
+    /// An empty buffer with room for `n` bytes, from the pool if it has one
+    /// of about that size: a small copy's snapshot took the 174 MB buffer kept
+    /// for the big heap's, which then got another, until eight of them were
+    /// reserved (1.4 GB in one run).
+    fn checkout(&self, n: usize) -> ActiveSnapshot<'_> {
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let most = n.saturating_mul(4).max(1 << 20);
+        let fit = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+            .min_by_key(|(_, v)| v.capacity())
+            .map(|(i, _)| i);
+        let mut buffer = match fit {
+            Some(i) => {
+                let buffer = pool.swap_remove(i);
+                self.idle.fetch_sub(buffer.capacity() as u64, Ordering::Relaxed);
+                buffer
+            }
+            None => Vec::with_capacity(n),
+        };
+        buffer.clear();
+        self.active.fetch_add(buffer.capacity() as u64, Ordering::Relaxed);
+        ActiveSnapshot { buffer, active: &self.active }
+    }
+
+    /// At most eight buffers stay, the largest first; keep that first
+    /// one even if it exceeds the budget, then the rest up to the budget.
+    fn give_back(&self, snapshot: ActiveSnapshot<'_>) {
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(snapshot.into_idle());
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        pool.truncate(8);
+        let (mut seen, mut total, mut idle) = (0, 0usize, 0);
+        pool.retain(|v| {
+            seen += 1;
+            total = total.saturating_add(v.capacity());
+            let keep = seen == 1 || total <= self.kept;
+            if keep {
+                idle = total;
+            }
+            keep
+        });
+        self.idle.store(idle as u64, Ordering::Relaxed);
+    }
+
+    fn census(&self) -> (u64, u64) {
+        (self.active.load(Ordering::Relaxed), self.idle.load(Ordering::Relaxed))
+    }
+}
+
+/// Active and idle CPU snapshot buffer capacity, not committed or resident
+/// pages. The two loads do not take a lock or look at any buffer, and can
+/// straddle a checkout or a return.
+pub(crate) fn snapshot_census() -> (u64, u64) {
+    SNAPSHOT_POOL.census()
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_capacity_follows_checkout_return_reuse_and_drop() {
+    let pool = SnapshotPool::new(4096);
+    assert_eq!(pool.census(), (0, 0));
+    let snapshot = pool.checkout(64);
+    let capacity = snapshot.buffer.capacity() as u64;
+    let first = snapshot.buffer.as_ptr();
+    assert_eq!(pool.census(), (capacity, 0));
+    pool.give_back(snapshot);
+    assert_eq!(pool.census(), (0, capacity));
+
+    let snapshot = pool.checkout(32);
+    assert_eq!(snapshot.buffer.as_ptr(), first);
+    assert_eq!(pool.census(), (capacity, 0));
+    drop(snapshot);
+    assert_eq!(pool.census(), (0, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn idle_snapshot_capacity_excludes_trimmed_buffers() {
+    let pool = SnapshotPool::new(4096);
+    let snapshots: Vec<_> = (0..9).map(|_| pool.checkout(64)).collect();
+    let capacity = snapshots[0].buffer.capacity() as u64;
+    for snapshot in snapshots {
+        pool.give_back(snapshot);
+    }
+    assert_eq!(pool.census(), (0, 8 * capacity));
+
+    let pool = SnapshotPool::new(128);
+    let small = pool.checkout(64);
+    let medium = pool.checkout(96);
+    let large = pool.checkout(256);
+    let medium_capacity = medium.buffer.capacity() as u64;
+    let large_capacity = large.buffer.capacity() as u64;
+    pool.give_back(small);
+    pool.give_back(medium);
+    assert_eq!(pool.census(), (large_capacity, medium_capacity));
+    pool.give_back(large);
+    assert_eq!(pool.census(), (0, large_capacity));
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1096,7 +1203,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => (shadow.data as usize, before.buffer.as_ptr() as usize, shadow.start as usize, from, to),
                 None => {
                     if from < to {
                         let id = shadow.id;
@@ -1611,7 +1718,7 @@ pub(crate) fn memory() -> [u64; 6] {
         (seen.len() as u64, bytes)
     };
     let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = SNAPSHOT_POOL.buffers.lock().unwrap_or_else(|e| e.into_inner());
         (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
     };
     [
@@ -1634,6 +1741,21 @@ impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
+    }
+
+    pub(crate) fn dred_backing(&self) -> crate::mesh_dred::Backing {
+        use crate::mesh_dred::Backing;
+        if self.taken {
+            Backing::Taken
+        } else if self.owned() {
+            Backing::Owned
+        } else if self.fed {
+            Backing::Fed
+        } else if self.uploaded.is_some() {
+            Backing::Uploaded
+        } else {
+            Backing::Mirror
+        }
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2330,11 +2452,11 @@ impl Shadow {
         let snapshot = before.get_or_insert_with(|| {
             #[cfg(feature = "diagnostics")]
             SNAP_STATS[6].fetch_add(1, Ordering::Relaxed);
-            pooled(total)
+            SNAPSHOT_POOL.checkout(total)
         });
         #[cfg(feature = "diagnostics")]
         SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let at = snapshot.as_mut_ptr() as usize;
+        let at = snapshot.buffer.as_mut_ptr() as usize;
         // Noted, and taken with the submission's other snapshots when its
         // refreshes are done (`take_snapshots`): the range is declared from
         // here on, so nothing changes its bytes before then. The snapshot's
@@ -2377,7 +2499,7 @@ impl Shadow {
         {
             // SAFETY: `writing` set the snapshot's bytes of every declared
             // range, at the copy's offsets.
-            let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
+            let before = unsafe { std::slice::from_raw_parts(before.buffer.as_ptr().add(from), to - from) };
             // By 64 KiB piece: title memory read only where the GPU wrote.
             let differing = found;
             #[cfg(feature = "diagnostics")]
@@ -2477,7 +2599,7 @@ impl Shadow {
         // (`writing`), and these offsets are in a range declared and not
         // done with, whose bytes it holds; nothing else touches them
         // without the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
+        let held = unsafe { std::slice::from_raw_parts_mut(before.buffer.as_mut_ptr().add(at), n) };
         let Some(first) = first_difference(now, held) else {
             return 0;
         };
@@ -2522,7 +2644,8 @@ impl Shadow {
             // nothing declared is released early (the lock order is
             // `pending`, `before`, `SNAPS`, as in `writing`).
             {
-                let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
+                let lo = bytes.buffer.as_ptr() as usize;
+                let hi = lo + bytes.buffer.capacity();
                 let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
                 let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
                 if noted > 0 {
@@ -2530,7 +2653,7 @@ impl Shadow {
                     race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));
                 }
             }
-            give_back(bytes);
+            SNAPSHOT_POOL.give_back(bytes);
         }
     }
 
@@ -2699,7 +2822,7 @@ impl Shadow {
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
-                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.buffer.as_mut_ptr().add(at), n) };
                     for (r, m) in changed_runs(title, held) {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
