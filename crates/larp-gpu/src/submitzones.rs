@@ -15,12 +15,46 @@
 
 use std::cell::RefCell;
 use std::fmt::Write;
+use std::sync::OnceLock;
 use std::time::Instant;
 use larp_tracy::Zone;
 
 mod timing;
-pub(crate) use timing::CapWait;
+pub(crate) use timing::{CapFlight, CapReport, CapWait};
 use timing::{Reports, SlowCall, Timing};
+
+static CAP_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn flight_send_time() -> Instant {
+    let now = Instant::now();
+    CAP_EPOCH.get_or_init(|| now);
+    now
+}
+
+pub(crate) fn report_cap_wait(report: CapReport, next_send: Instant) {
+    static REPORTS: Reports = Reports::new();
+    let [total, graphics, compute, fetch, landing, outside] = report.phases;
+    let Some(line) = REPORTS.start(total) else { return };
+    let (skipped, longest_skipped) = line.take_skipped();
+    let epoch = *CAP_EPOCH.get().expect("a wait at the list cap follows a send");
+    let us = |at: Instant| at.duration_since(epoch).as_micros();
+    let oldest = report.oldest.as_ref();
+    tracing::info!(
+        target: "larp_gpu::host",
+        "the relay at the in-flight list cap: {} ms; waiting on flight fences: graphics {} ms, compute {} ms; \
+         waiting on a fallback fetch fence {} ms; other landing work {} ms; outside those phases {} ms; \
+         oldest_submission={:?} queue={:?} fence_target={:?} fence_completed_at_start={:?} \
+         flight_sent_us={:?} fence_observed_us={:?} relay_landed_us={:?} wait_start_us={} wait_end_us={} \
+         worker_queue_depth={:?} next_send_us={} after_wait_to_next_send_us={}; \
+         {skipped} more slow cap waits since the last line, the longest {longest_skipped} ms",
+        total.as_millis(), graphics.as_millis(), compute.as_millis(), fetch.as_millis(), landing.as_millis(), outside.as_millis(),
+        oldest.map(|o| o.flight.number), oldest.map(|o| o.flight.queue), oldest.map(|o| o.flight.fence),
+        oldest.map(|o| o.completed_at_start), oldest.map(|o| us(o.flight.sent)),
+        oldest.and_then(|o| o.observed).map(us), oldest.and_then(|o| o.landed).map(us),
+        us(report.began), us(report.ended), report.worker_depth, us(next_send),
+        next_send.saturating_duration_since(report.ended).as_micros(),
+    );
+}
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]

@@ -248,32 +248,50 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// Whether the alias-pool sharing policy is enabled for the run, before
+/// the first card budget is known (`LARP_ALIAS_SHARE=0` turns it off).
+pub(crate) fn alias_share_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_SHARE").as_deref() != Ok("0"));
+    *ENABLED
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`). Decide by the first
+/// budget there is, and keep that decision: the budget moves while the
+/// title runs, and a pool laid out is not taken apart.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
+    if !alias_share_enabled() {
+        return false;
+    }
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_for_budget(f.budget))),
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]). The system budgets less than the card's full size:
+/// on a 16 GiB card a drive used 13.4–13.5 GB out of 14.1–14.3 GB.
+/// On cards with a larger budget, keep a host copy of each resource and
+/// do not build a shared layout.
+fn share_for_budget(budget: u64) -> bool {
+    budget < 16 << 30
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share_for_budget;
+
+    #[test]
+    fn alias_sharing_covers_the_budget_of_a_16_gib_card() {
+        assert!(share_for_budget(9 << 30));
+        assert!(share_for_budget(14_500 << 20));
+        assert!(share_for_budget((16 << 30) - 1));
+        assert!(!share_for_budget(16 << 30));
+    }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

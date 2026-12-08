@@ -189,6 +189,21 @@ pub(crate) fn compress_dxil() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_DXIL_COMPRESS").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Whether the creation-list writer borrows its queued containers from the
+/// shader table. The list and its store have the same bytes either way;
+/// this only selects what is kept between a creation and its save.
+pub(crate) fn share_created_shaders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHARE_CREATED_SHADERS").as_deref() != Ok("0"))
+}
+
+/// Whether the first creation-list save hashes the shader store in pieces
+/// instead of reading and copying its containers into memory.
+pub(crate) fn stream_shader_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STREAM_SHADER_INDEX").as_deref() != Ok("0"))
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -1019,6 +1034,10 @@ pub fn use_pipeline_profile(build: &str) {
 
 pub(super) fn hot_warmup() -> bool {
     profile::on()
+}
+
+pub(super) fn hot_tail() -> bool {
+    make::hot_tail_on()
 }
 
 pub(super) fn retain_slow() -> bool {

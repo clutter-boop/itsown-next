@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 mod submitter;
+#[cfg(test)]
+mod warp_submit;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -28,6 +30,7 @@ mod byteviews;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod mesh_dred;
 mod heaps;
 mod sparse;
 pub mod cardmem;
@@ -136,6 +139,10 @@ pub use titleviews::title_memory_view;
 pub fn submission_thread() -> bool {
     submitter::on()
 }
+/// Whether cleanup sweeps run without waiting for flights, for the startup defaults line.
+pub fn nonblocking_sweep() -> bool {
+    host::nonblocking_sweep()
+}
 /// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
 /// on by default on x86-64), for the same line.
 pub fn upload_heap() -> bool {
@@ -146,11 +153,20 @@ pub fn upload_heap() -> bool {
 pub fn heap_pass_submit() -> bool {
     draw::heap_pass_on_submit()
 }
+/// Whether heap slots whose picks did not change skip the bookkeeping.
+pub fn skip_unchanged_heap_picks() -> bool {
+    draw::skip_unchanged_heap_picks()
+}
 /// Whether placed textures reuse the size their allocation returned
 /// instead of asking the driver again (`texevents`; on by default), for
 /// the same line.
 pub fn placed_texture_size() -> bool {
     texevents::placed_size_enabled()
+}
+/// Whether the alias pool shares its host copies on cards within the
+/// budget threshold, for the startup defaults line.
+pub fn alias_share_enabled() -> bool {
+    cardmem::alias_share_enabled()
 }
 /// Whether the current staging arena is used again from its start once
 /// the card has finished with it, before a new one is made (`staging`; on
@@ -162,6 +178,10 @@ pub fn staging_reuse_current() -> bool {
 /// startup defaults line.
 pub fn dedup_global_barriers() -> bool {
     barriers::dedup_globals_on()
+}
+/// Whether redundant post-build UAV barriers are skipped, for the startup defaults line.
+pub fn rt_skip_idle_barrier() -> bool {
+    rt::skip_idle_barrier()
 }
 /// Whether the driver's Reflex sleep before the game tick is given
 /// (`reflex`; on by default), for the same line.
@@ -183,10 +203,24 @@ pub fn dxil_survey() -> bool {
 pub fn compress_dxil() -> bool {
     pipeline::compress_dxil()
 }
+/// Whether the creation list shares the shader table's containers while
+/// waiting for a save (on by default), for the startup defaults line.
+pub fn share_created_shaders() -> bool {
+    pipeline::share_created_shaders()
+}
+/// Whether the first creation-list save streams its shader index (on by
+/// default), for the startup defaults line.
+pub fn stream_shader_index() -> bool {
+    pipeline::stream_shader_index()
+}
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
+}
+/// Whether capped hot warmup continues before render phases are ready.
+pub fn pipeline_hot_tail() -> bool {
+    pipeline::hot_tail()
 }
 /// Whether warmup retains live graphics PSOs from previous slow
 /// gameplay demands (on by default), for the startup defaults line.

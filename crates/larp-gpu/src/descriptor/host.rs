@@ -1013,6 +1013,11 @@ impl HostHeap {
         Some(self.dynamic_base + first as u32)
     }
 
+    #[cfg(test)]
+    pub(crate) fn free_dynamic(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Where the `size` bytes at title address `address` (a table's
     /// constant view's constants, a buffer view's bytes) lie in the heap
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
@@ -1244,6 +1249,12 @@ impl HostHeap {
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *changed).into_iter().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warp_reread_buffers(&self) {
+        let slots = self.buffer_slots();
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
     }
 
     /// Whether title slot `index` is among those the next

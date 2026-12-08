@@ -38,6 +38,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use larp_pipeline::first_use::HotTail;
+
 use super::{Shader, profile};
 use super::host::{GraphicsState, HostPipeline};
 
@@ -431,6 +433,7 @@ fn slow_demand(p: &Pending, frame: u64, elapsed: Duration) {
         frame,
         quad = p.base.is_some(),
         compute = p.computes(),
+        hot_selected = profile::hot().is_some_and(|hot| hot.contains(&p.key)),
         warmup,
         maker,
         wait_ms = ms(elapsed),
@@ -1215,21 +1218,32 @@ static HOT_RELEASE: OnceLock<&'static str> = OnceLock::new();
 static WARM_LISTED: AtomicU64 = AtomicU64::new(0);
 static HOT_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static HOT_CANCELLED: AtomicU64 = AtomicU64::new(0);
+static HOT_TAIL_STARTED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn hot_tail_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIPELINE_HOT_TAIL").as_deref() != Ok("0"))
+}
 
 fn warm_started() -> Instant {
     static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
 }
 
-/// Called by either gate. Remove only work not yet started; entries promoted
-/// by a real draw remain requested and their wait is not curtailed. The
-/// queue lock excludes worker claims and late speculative enqueues while
-/// closing the gate, so no such work can start after it gives input back.
-fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
+/// Both gates share one blocking decision. On a capped menu release, keep
+/// making already selected work at reduced concurrency until the tail's
+/// deadline or the render-phase gate, whichever comes first. That second
+/// gate never waits for the tail. It and worker claims share the queue lock,
+/// so optional work cannot start after render-phase release.
+fn release_hot(hot: &profile::Hot, at_render_phases: bool) -> Option<&'static str> {
     if hot_replayable() != Some(true) {
         return None;
     }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reason) = HOT_RELEASE.get() {
+        if at_render_phases {
+            cancel_hot(&mut queue);
+        }
         return Some(*reason);
     }
     let reason = if hot.remaining() == 0 {
@@ -1239,8 +1253,22 @@ fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
     } else {
         return None;
     };
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let workers = WORKERS.load(Ordering::Relaxed);
+    if reason == "wall_time_cap" && !at_render_phases && !AT_PHASES.load(Ordering::Relaxed)
+        && hot_tail_on() && workers > 1
+    {
+        queue.hot_tail = Some(HotTail::new(Instant::now(), workers));
+    } else {
+        cancel_hot(&mut queue);
+    }
+    Some(*HOT_RELEASE.get_or_init(|| reason))
+}
+
+/// Only unstarted optional work is removed. A title request can promote
+/// an entry before this runs, or claim it on demand afterward.
+fn cancel_hot(queue: &mut Queue) {
     if !HOT_CLOSED.swap(true, Ordering::Relaxed) {
+        queue.hot_tail = None;
         let mut cancelled = 0;
         let hot = std::mem::take(&mut queue.hot);
         for p in queue.queued.drain(..).chain(hot.into_values()) {
@@ -1252,7 +1280,12 @@ fn close_hot(hot: &profile::Hot) -> Option<&'static str> {
         HOT_CANCELLED.store(cancelled, Ordering::Relaxed);
         WAITING.fetch_sub(cancelled, Ordering::Relaxed);
     }
-    Some(*HOT_RELEASE.get_or_init(|| reason))
+}
+
+fn expire_hot_tail(queue: &mut Queue, now: Instant) {
+    if queue.hot_tail.as_ref().is_some_and(|tail| tail.expired(now)) {
+        cancel_hot(queue);
+    }
 }
 
 fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
@@ -1264,6 +1297,8 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
     let (shader_cache_hits_total, shader_cache_misses_total) = crate::shader_cache::counts();
     let [pso_blob_hits_total, pso_blob_misses_total, pso_blob_refused_total, pso_blob_damaged_total] =
         super::blobs::outcomes();
+    let (pso_blob_read_us_total, [pso_create_compute_us, pso_create_graphics_us, pso_create_mesh_us]) =
+        super::blobs::warmup_times_us();
     tracing::info!(
         gate,
         mode = profile::mode(),
@@ -1279,8 +1314,11 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
         finished_jobs = FINISHED.load(Ordering::Relaxed),
         deferred_listed = HOT_DEFERRED.load(Ordering::Relaxed),
         cancelled_hot = HOT_CANCELLED.load(Ordering::Relaxed),
+        hot_tail_started = HOT_TAIL_STARTED.load(Ordering::Relaxed),
         still_queued = waiting(),
         speculative_busy = SPECULATIVE_BUSY.load(Ordering::Relaxed),
+        workers = WORKERS.load(Ordering::Relaxed),
+        worker_make_us_total = WORKER_NS[1].load(Ordering::Relaxed) / 1_000,
         history_scanned = LISTED_QUEUED.load(Ordering::Relaxed),
         shader_cache_hits_total,
         shader_cache_misses_total,
@@ -1288,6 +1326,10 @@ fn warm_summary(gate: &str, reason: &str, elapsed: Duration) {
         pso_blob_misses_total,
         pso_blob_refused_total,
         pso_blob_damaged_total,
+        pso_blob_read_us_total,
+        pso_create_compute_us,
+        pso_create_graphics_us,
+        pso_create_mesh_us,
         "pipeline warmup: gate released"
     );
 }
@@ -1319,7 +1361,7 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(true, Ordering::Relaxed);
     let reason = loop {
         if let Some(hot) = profile::hot() {
-            if let Some(reason) = close_hot(hot) {
+            if let Some(reason) = release_hot(hot, true) {
                 break reason;
             }
         } else if (!profile::collecting() || LISTED_QUEUED.load(Ordering::Acquire))
@@ -1376,8 +1418,15 @@ fn progress() {
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
-            if hold && let Some(hot) = profile::hot() {
-                if let Some(reason) = close_hot(hot) {
+            if let Some(hot) = profile::hot() {
+                if !hold {
+                    if !HOT_CLOSED.load(Ordering::Relaxed) {
+                        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        expire_hot_tail(&mut queue, Instant::now());
+                    }
+                    continue;
+                }
+                if let Some(reason) = release_hot(hot, false) {
                     HOLD.store(false, Ordering::Relaxed);
                     warm_summary("menu", reason, warm_started().elapsed());
                     if shown.take().is_some() {
@@ -1390,9 +1439,6 @@ fn progress() {
                     shown = Some((ready, selected));
                     crate::overlay::show_at_top(progress_panel(ready, selected));
                 }
-                continue;
-            }
-            if profile::hot().is_some() {
                 continue;
             }
             if waiting == 0 {
@@ -1512,6 +1558,7 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     hot: BTreeMap<usize, Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    hot_tail: Option<HotTail>,
 }
 
 impl Queue {
@@ -1520,6 +1567,7 @@ impl Queue {
             queued: VecDeque::new(),
             hot: BTreeMap::new(),
             requested: VecDeque::new(),
+            hot_tail: None,
         }
     }
 
@@ -1541,7 +1589,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<(Arc<Pending>, bool)> {
+    fn pop(&mut self, speculative_allowed: bool) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1549,6 +1597,9 @@ impl Queue {
         let (p, speculative) = if let Some(p) = requested {
             (p, false)
         } else {
+            if !speculative_allowed {
+                return None;
+            }
             // A better-ranked job that became ready later can overtake
             // speculative work still queued, not work already in flight.
             let p = std::iter::from_fn(|| self.hot.pop_first().map(|(_, p)| p).or_else(|| self.queued.pop_front()))
@@ -1557,6 +1608,27 @@ impl Queue {
         };
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, speculative))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttling_leaves_hot_work_queued_and_still_serves_requests() {
+        let hot = Arc::new(Pending::new(Vec::new(), None));
+        let asked = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&hot, QUEUED, Some(0)), Some(true));
+        assert!(queue.pop(false).is_none());
+        assert_eq!(queue.push(&asked, REQUESTED, None), Some(true));
+        let (next, speculative) = queue.pop(false).unwrap();
+        assert!(Arc::ptr_eq(&next, &asked));
+        assert!(!speculative);
+        let (next, speculative) = queue.pop(true).unwrap();
+        assert!(Arc::ptr_eq(&next, &hot));
+        assert!(speculative);
     }
 }
 
@@ -1594,8 +1666,17 @@ fn start(p: &Arc<Pending>, priority: u8, hot_rank: Option<usize>) {
 fn next() -> (Arc<Pending>, Option<Instant>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some((p, speculative)) = queue.pop() {
+        let now = Instant::now();
+        expire_hot_tail(&mut queue, now);
+        let tail = queue.hot_tail.is_some();
+        let allowed = queue.hot_tail.as_ref().is_none_or(|tail| {
+            tail.can_claim(now, SPECULATIVE_BUSY.load(Ordering::Relaxed))
+        });
+        if let Some((p, speculative)) = queue.pop(allowed) {
             let began = speculative.then(|| {
+                if tail {
+                    HOT_TAIL_STARTED.fetch_add(1, Ordering::Relaxed);
+                }
                 SPECULATIVE_BUSY.fetch_add(1, Ordering::Relaxed);
                 if PLAYING_SINCE.get().is_some() {
                     SPECULATIVE_STARTED_IN_PLAY.fetch_add(1, Ordering::Relaxed);

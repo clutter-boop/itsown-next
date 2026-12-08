@@ -1932,6 +1932,8 @@ struct Mine {
 }
 
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES_ENDED: AtomicU64 = AtomicU64::new(0);
+static MINE_SLOTS_BACK: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -1953,6 +1955,59 @@ thread_local! {
 /// submitting thread's sweep, which only tries).
 fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
     MINE.with(|m| f(&mut m.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+/// Drops a thread's registration on the submitter, not during TLS teardown.
+fn live_mines() -> Vec<Arc<Mutex<Mine>>> {
+    let (ended, live) = {
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let ended: Vec<_> = mines.extract_if(.., |mine| Arc::strong_count(mine) == 1).collect();
+        (ended, mines.clone())
+    };
+    let n = ended.len();
+    drop(ended);
+    if n != 0 {
+        MINES_ENDED.fetch_add(n as u64, Relaxed);
+    }
+    live
+}
+
+#[cfg(test)]
+#[test]
+fn mine_is_reaped_only_after_its_thread_exits() {
+    let (registered, mine) = std::sync::mpsc::channel();
+    let (finish, done) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        MINE.with(|mine| registered.send(Arc::downgrade(mine)).unwrap());
+        done.recv().unwrap();
+    });
+    let mine = mine.recv().unwrap();
+    assert!(live_mines().iter().any(|live| std::ptr::eq(Arc::as_ptr(live), mine.as_ptr())));
+    finish.send(()).unwrap();
+    thread.join().unwrap();
+    assert!(!live_mines().iter().any(|live| std::ptr::eq(Arc::as_ptr(live), mine.as_ptr())));
+    assert!(mine.upgrade().is_none());
+}
+
+pub(crate) fn mine_report() {
+    let live = MINES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let ended = MINES_ENDED.load(Relaxed);
+    let returned = MINE_SLOTS_BACK.load(Relaxed);
+    tracing::info!("staged view thread caches: {live} registered, {ended} reaped with {returned} unused slots returned since the start");
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // These slots never went to a view. The set gives its used slots
+        // back separately, after the lists that may name them end.
+        if let Some(heap) = heap()
+            && !self.slots.is_empty()
+        {
+            let returned = self.slots.len();
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+            MINE_SLOTS_BACK.fetch_add(returned as u64, Relaxed);
+        }
+    }
 }
 
 impl Mine {
@@ -2202,9 +2257,8 @@ pub(crate) fn sweep() {
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
+    // Reap exited threads; end stale sets of threads still running.
+    for mine in live_mines() {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
