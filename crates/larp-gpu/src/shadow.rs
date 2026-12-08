@@ -1743,6 +1743,21 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    pub(crate) fn dred_backing(&self) -> crate::mesh_dred::Backing {
+        use crate::mesh_dred::Backing;
+        if self.taken {
+            Backing::Taken
+        } else if self.owned() {
+            Backing::Owned
+        } else if self.fed {
+            Backing::Fed
+        } else if self.uploaded.is_some() {
+            Backing::Uploaded
+        } else {
+            Backing::Mirror
+        }
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)

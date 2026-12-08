@@ -1,5 +1,7 @@
 param(
-    [string]$Toolchain
+    [string]$Toolchain,
+    [switch]$Workspace,
+    [string]$PackageCache
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +14,12 @@ if ($Toolchain) {
     $cargoArgs += "+$Toolchain"
 }
 $tests = @('warp_stability', 'warp_perf', 'warp_corpus_replay')
-$cargoArgs += @('test', '--release', '--locked', '-p', 'larp-shader', '--features', 'host', '--no-run', '--message-format=json')
+$cargoArgs += @('test', '--release', '--locked', '--no-run', '--message-format=json')
+if ($Workspace) {
+    $cargoArgs += '--workspace'
+} else {
+    $cargoArgs += @('-p', 'larp-shader', '--features', 'host')
+}
 foreach ($test in $tests) {
     $cargoArgs += @('--test', $test)
 }
@@ -44,21 +51,31 @@ $destinations = @($found.Values | Sort-Object -Unique | ForEach-Object {
 
 # Windows Server 2022's system WARP only exposes SM 6.2. Keep the
 # redistributable runtime and matching debug layers private to the tests.
-$packages = @(
-    @{ Id = 'microsoft.direct3d.warp'; Version = '1.0.23'; Files = @('d3d10warp.dll') }
-    @{ Id = 'microsoft.direct3d.d3d12'; Version = '1.621.0'; Files = @('D3D12Core.dll', 'd3d12SDKLayers.dll') }
-)
+$packages = Get-Content -LiteralPath (Join-Path $PSScriptRoot test-warp-packages.json) -Raw | ConvertFrom-Json
 $scratch = New-Item -ItemType Directory (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+if (!$PackageCache) {
+    $PackageCache = Join-Path $scratch runtime
+}
 try {
     foreach ($package in $packages) {
         $id, $version = $package.Id, $package.Version
-        $archive = Join-Path $scratch "$id.zip"
-        $contents = Join-Path $scratch $id
-        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $archive
-        Expand-Archive -LiteralPath $archive -DestinationPath $contents
+        $cached = Join-Path $PackageCache "$id.$version"
+        $missing = $package.Files | Where-Object { !(Test-Path -LiteralPath (Join-Path $cached $_) -PathType Leaf) }
+        if ($missing) {
+            $archive = Join-Path $scratch "$id.zip"
+            $contents = Join-Path $scratch $id
+            Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $archive
+            Expand-Archive -LiteralPath $archive -DestinationPath $contents
+            New-Item -ItemType Directory -Force $cached | Out-Null
+            foreach ($dll in $package.Files) {
+                Copy-Item -LiteralPath (Join-Path $contents "build/native/bin/x64/$dll") -Destination $cached -Force
+            }
+        } else {
+            Write-Output "Cache hit for $id $version"
+        }
         foreach ($dll in $package.Files) {
             foreach ($destination in $destinations) {
-                Copy-Item (Join-Path $contents "build/native/bin/x64/$dll") $destination -Force
+                Copy-Item -LiteralPath (Join-Path $cached $dll) -Destination $destination -Force
             }
         }
         Write-Output "Provisioned $id $version in $($destinations -join ', ')"

@@ -1,0 +1,12 @@
+[
+  {
+    "Id": "microsoft.direct3d.warp",
+    "Version": "1.0.23",
+    "Files": ["d3d10warp.dll"]
+  },
+  {
+    "Id": "microsoft.direct3d.d3d12",
+    "Version": "1.621.0",
+    "Files": ["D3D12Core.dll", "d3d12SDKLayers.dll"]
+  }
+]

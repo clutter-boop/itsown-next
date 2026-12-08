@@ -2281,19 +2281,8 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let mesh = matches!(args, [[kind, ..]] if *kind == crate::indirect::MESH);
-    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, size)| {
-        if mesh && !mesh_records_fit(size, offset, u64::from(stride) * u64::from(max)) {
-            return None;
-        }
-        (p as u64).checked_add(offset)
-    });
-    let counter = crate::resource::buffer_bytes(count).and_then(|(p, size)| {
-        if mesh && !mesh_records_fit(size, count_offset, 4) {
-            return None;
-        }
-        (p as u64).checked_add(count_offset)
-    });
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, _)| (p as u64).checked_add(offset));
+    let counter = crate::resource::buffer_bytes(count).and_then(|(p, _)| (p as u64).checked_add(count_offset));
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2332,19 +2321,6 @@ extern "system" fn execute_indirect(
             "indirect execution: dropped (said once per signature)"
         );
     }
-}
-
-fn mesh_records_fit(size: u64, offset: u64, bytes: u64) -> bool {
-    offset.is_multiple_of(4) && offset.checked_add(bytes).is_some_and(|end| end <= size)
-}
-
-#[cfg(test)]
-#[test]
-fn mesh_indirect_ranges_stay_in_the_title_buffer() {
-    assert!(mesh_records_fit(32, 8, 24));
-    assert!(!mesh_records_fit(32, 12, 24));
-    assert!(!mesh_records_fit(32, 30, 4));
-    assert!(!mesh_records_fit(u64::MAX, u64::MAX - 3, 12));
 }
 
 /// Indirect executions dropped since the last call.

@@ -45,8 +45,10 @@ pub use larp_gpu::descriptor::view_slot_freed;
 pub fn report_defaults() {
     let state = |on: bool| if on { "on" } else { "off" };
     tracing::info!(
-        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), the heap pass on it {} \
-         (LARP_HEAP_PASS_SUBMIT=0), a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
+        "defaults: the submission thread {} (LARP_SUBMIT_THREAD=0 turns it off), \
+         the non-blocking cleanup sweep {} (LARP_NONBLOCKING_SWEEP=0), the heap pass on it {} \
+         (LARP_HEAP_PASS_SUBMIT=0), unchanged heap picks skipped {} (LARP_SKIP_UNCHANGED_HEAP_PICKS=0), \
+         a GPU upload heap for the fed graphics heap {} (LARP_UPLOAD_HEAP=0), zlib \
          requests kept in the DirectStorage store {} (LARP_DSTORAGE_CACHE_ZLIB=0), DirectStorage reads straight into \
          mip buffers {} (LARP_DSTORAGE_DIRECT_MIP_READ=0), placed texture allocation sizes reused {} \
          (LARP_PLACED_TEXTURE_SIZE=0), the completed current staging arena reused {} (LARP_STAGING_REUSE_CURRENT=0), \
@@ -59,12 +61,16 @@ pub fn report_defaults() {
          queued creation-list shader containers shared {} (LARP_SHARE_CREATED_SHADERS=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
+         capped hot warmup continued before render phases {} (LARP_PIPELINE_HOT_TAIL=0), \
          live retention of slow graphics PSOs in warmup {} (LARP_PIPELINE_RETAIN_SLOW=0), \
          the memory commit census {} (LARP_COMMIT_CENSUS=0), adjacent duplicate host global barriers skipped {} \
          (LARP_DEDUP_GLOBAL_BARRIERS=0), redundant ray-tracing post-build UAV barriers skipped {} \
-         (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0)",
+         (LARP_RT_SKIP_IDLE_BARRIER=0), the shared alias pool for card budgets below 16 GiB {} (LARP_ALIAS_SHARE=0), \
+         already stamped descriptor frees skipped in the queue scan {} (LARP_SLOTFREE_STAMP_CURSOR=0)",
         state(larp_gpu::submission_thread()),
+        state(larp_gpu::nonblocking_sweep()),
         state(larp_gpu::heap_pass_submit()),
+        state(larp_gpu::skip_unchanged_heap_picks()),
         state(larp_gpu::upload_heap()),
         state(modules::dstorage::zlib_kept()),
         state(modules::dstorage::direct_mip_read()),
@@ -81,11 +87,13 @@ pub fn report_defaults() {
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
         state(larp_gpu::pipeline_hot_warmup()),
+        state(larp_gpu::pipeline_hot_tail()),
         state(larp_gpu::pipeline_retain_slow()),
         state(larp_gpu::commit_census()),
         state(larp_gpu::dedup_global_barriers()),
         state(larp_gpu::rt_skip_idle_barrier()),
         state(larp_gpu::alias_share_enabled()),
+        state(larp_gpu::slotfree::stamp_cursor_enabled()),
     );
 }
 pub use larp_gpu::descriptor::view_slot_freeing;

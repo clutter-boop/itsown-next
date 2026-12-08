@@ -30,6 +30,7 @@ mod byteviews;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod mesh_dred;
 mod heaps;
 mod sparse;
 pub mod cardmem;
@@ -138,6 +139,10 @@ pub use titleviews::title_memory_view;
 pub fn submission_thread() -> bool {
     submitter::on()
 }
+/// Whether cleanup sweeps run without waiting for flights, for the startup defaults line.
+pub fn nonblocking_sweep() -> bool {
+    host::nonblocking_sweep()
+}
 /// Whether the fed graphics heap asks for a GPU upload heap (`heapfeed`;
 /// on by default on x86-64), for the same line.
 pub fn upload_heap() -> bool {
@@ -147,6 +152,10 @@ pub fn upload_heap() -> bool {
 /// with it), for the same line.
 pub fn heap_pass_submit() -> bool {
     draw::heap_pass_on_submit()
+}
+/// Whether heap slots whose picks did not change skip the bookkeeping.
+pub fn skip_unchanged_heap_picks() -> bool {
+    draw::skip_unchanged_heap_picks()
 }
 /// Whether placed textures reuse the size their allocation returned
 /// instead of asking the driver again (`texevents`; on by default), for
@@ -203,6 +212,10 @@ pub fn share_created_shaders() -> bool {
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {
     pipeline::hot_warmup()
+}
+/// Whether capped hot warmup continues before render phases are ready.
+pub fn pipeline_hot_tail() -> bool {
+    pipeline::hot_tail()
 }
 /// Whether warmup retains live graphics PSOs from previous slow
 /// gameplay demands (on by default), for the startup defaults line.
