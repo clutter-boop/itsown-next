@@ -74,6 +74,11 @@ class PerfSummaryTests(unittest.TestCase):
             rows = summarize([f"defaults: the creation-list shader index streamed {state} (LARP_STREAM_SHADER_INDEX=0)"])
             self.assertIn(f"LARP_STREAM_SHADER_INDEX: {state}", rows["Defaults"])
 
+    def test_streamed_full_history_shader_containers_default(self):
+        for state in ("on", "off"):
+            rows = summarize([f"defaults: full-history shader containers streamed {state} (LARP_STREAM_SHADER_READ=0)"])
+            self.assertIn(f"LARP_STREAM_SHADER_READ: {state}", rows["Defaults"])
+
     def test_current_telemetry(self):
         rows = summarize([
             "defaults: the submission thread on (LARP_SUBMIT_THREAD=0 turns it off), "
