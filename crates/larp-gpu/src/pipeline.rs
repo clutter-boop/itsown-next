@@ -204,6 +204,13 @@ pub(crate) fn stream_shader_index() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_STREAM_SHADER_INDEX").as_deref() != Ok("0"))
 }
 
+/// Whether full-history warmup reads the shader store directly into its
+/// record buffers instead of keeping a copy of the whole file as well.
+pub(crate) fn stream_shader_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STREAM_SHADER_READ").as_deref() != Ok("0"))
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.

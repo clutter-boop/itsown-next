@@ -213,6 +213,11 @@ pub fn share_created_shaders() -> bool {
 pub fn stream_shader_index() -> bool {
     pipeline::stream_shader_index()
 }
+/// Whether full-history warmup streams its shader containers (on by
+/// default), for the startup defaults line.
+pub fn stream_shader_read() -> bool {
+    pipeline::stream_shader_read()
+}
 /// Whether a usable first-use profile limits the startup pipeline warmup
 /// (on by default), for the startup defaults line.
 pub fn pipeline_hot_warmup() -> bool {

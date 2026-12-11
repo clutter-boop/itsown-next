@@ -449,7 +449,57 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 /// logged; empty with no cache folder or no file.
 pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+    containers_in(dir, super::stream_shader_read())
+}
+
+fn containers_in(dir: &Path, stream: bool) -> HashMap<String, Vec<u8>> {
+    let path = dir.join(SHADERS_FILE);
+    if !stream {
+        return parse_shaders(&std::fs::read(path).unwrap_or_default()).0;
+    }
+    let read = || {
+        let file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        scan_shader_containers(io::BufReader::with_capacity(64 << 10, file), size)
+    };
+    read().unwrap_or_default()
+}
+
+/// Read each record into the buffer the full-history replay will keep,
+/// without holding a second copy of the whole store. A short tail leaves
+/// the complete records usable; any other I/O error discards the read.
+fn scan_shader_containers(mut reader: impl Read, size: u64) -> io::Result<HashMap<String, Vec<u8>>> {
+    fn complete(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
+        match reader.read_exact(bytes) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    let mut stored = HashMap::new();
+    let mut tag = [0; SHADERS_TAG.len()];
+    if size < tag.len() as u64 || !complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
+        return Ok(stored);
+    }
+    let mut whole = tag.len() as u64;
+    while size - whole >= 4 {
+        let mut len = [0; 4];
+        if !complete(&mut reader, &mut len)? {
+            break;
+        }
+        let len = u64::from(u32::from_le_bytes(len));
+        if len > size - whole - 4 {
+            break;
+        }
+        let mut body = vec![0u8; len as usize];
+        if !complete(&mut reader, &mut body)? {
+            break;
+        }
+        stored.insert(blake3::hash(&body).to_hex()[..16].to_owned(), body);
+        whole += 4 + len;
+    }
+    Ok(stored)
 }
 
 /// The hot replay needs only a few shader containers. Read that store a
@@ -554,6 +604,64 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_container_read_matches_the_body_parser() {
+    let scratch = Scratch::new();
+    let file = scratch.0.join(SHADERS_FILE);
+    for stream in [true, false] {
+        assert!(containers_in(&scratch.0, stream).is_empty());
+    }
+
+    let large = vec![42; (64 << 10) + 37];
+    let mut records = SHADERS_TAG.to_vec();
+    for body in [b"a".as_slice(), &large, b"", b"a"] {
+        records.extend((body.len() as u32).to_le_bytes());
+        records.extend(body);
+    }
+    let partial_length = [&records[..], &[5, 0]].concat();
+    let partial_body = [&records[..], &[5, 0, 0, 0, b'x', b'y']].concat();
+    let oversized = [&records[..], &u32::MAX.to_le_bytes()].concat();
+    assert_eq!(parse_shaders(&records).0.len(), 3);
+    for bytes in [
+        b"".as_slice(),
+        b"VICPSHD",
+        b"VICPSHD2",
+        SHADERS_TAG,
+        &records,
+        &partial_length,
+        &partial_body,
+        &oversized,
+    ] {
+        std::fs::write(&file, bytes).unwrap();
+        let expected = parse_shaders(bytes).0;
+        for stream in [true, false] {
+            assert_eq!(containers_in(&scratch.0, stream), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shader_container_read_distinguishes_short_reads_from_io_errors() {
+    let bytes = [SHADERS_TAG.as_slice(), &[1, 0, 0, 0, b'a'], &[2, 0, 0, 0, b'b', b'c']].concat();
+    for cut in [3, 15, 18] {
+        let short = &bytes[..cut];
+        assert_eq!(scan_shader_containers(short, bytes.len() as u64).unwrap(), parse_shaders(short).0);
+        assert_eq!(
+            scan_shader_containers(short.chain(FailedRead), bytes.len() as u64).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    struct FailedRead;
+    impl Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
     }
 }
 

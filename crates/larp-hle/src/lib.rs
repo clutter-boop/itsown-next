@@ -60,6 +60,7 @@ pub fn report_defaults() {
          the DXIL survey {} (LARP_DXIL_SURVEY=0), retained DXIL packed in RAM {} (LARP_DXIL_COMPRESS=0), \
          queued creation-list shader containers shared {} (LARP_SHARE_CREATED_SHADERS=0), \
          the creation-list shader index streamed {} (LARP_STREAM_SHADER_INDEX=0), \
+         full-history shader containers streamed {} (LARP_STREAM_SHADER_READ=0), \
          the idle rumble worker parked {} (LARP_GAMEINPUT_IDLE_RUMBLE=0), the XMA decoder parked while no voice is \
          enabled {} (LARP_XMA_IDLE_DECODER=0), the first-use pipeline warmup {} (LARP_PIPELINE_HOT_WARMUP=0), \
          capped hot warmup continued before render phases {} (LARP_PIPELINE_HOT_TAIL=0), \
@@ -86,6 +87,7 @@ pub fn report_defaults() {
         state(larp_gpu::compress_dxil()),
         state(larp_gpu::share_created_shaders()),
         state(larp_gpu::stream_shader_index()),
+        state(larp_gpu::stream_shader_read()),
         state(modules::gameinput::park_idle_rumble()),
         state(modules::audio::park_idle_decoder()),
         state(larp_gpu::pipeline_hot_warmup()),
